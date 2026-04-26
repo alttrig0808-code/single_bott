@@ -740,9 +740,14 @@ def next_days_markup(prefix, days=7, include_back=False, back_cb="admin_menu"):
 
 def get_main_menu(user_id):
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    markup.row("Клиент", "Админ")
+    return markup
+
+
+def get_client_menu():
+    markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
     markup.add("Выбрать услугу")
-    if is_admin(user_id):
-        markup.add("Админка")
+    markup.add("Назад")
     return markup
 
 
@@ -2012,7 +2017,41 @@ def get_contact_value(message):
 def start(message):
     remember_tg_user(message.from_user)
     bot.send_message(
-        message.chat.id, "Главное меню", reply_markup=get_main_menu(message.chat.id)
+        message.chat.id,
+        "Кто ты? Выбери режим.",
+        reply_markup=get_main_menu(message.chat.id),
+    )
+
+
+@bot.message_handler(func=lambda m: m.text == "Клиент")
+def client_mode_entry(message):
+    remember_tg_user(message.from_user)
+    bot.send_message(
+        message.chat.id,
+        "Режим клиента",
+        reply_markup=get_client_menu(),
+    )
+
+
+@bot.message_handler(func=lambda m: m.text == "Админ")
+def admin_mode_entry(message):
+    remember_tg_user(message.from_user)
+    if not is_admin(message.chat.id):
+        bot.send_message(
+            message.chat.id,
+            "Этот режим доступен только администраторам.",
+            reply_markup=get_main_menu(message.chat.id),
+        )
+        return
+    open_admin_menu(message.chat.id, message.from_user.id)
+
+
+@bot.message_handler(func=lambda m: m.text == "Назад")
+def back_to_main_menu(message):
+    bot.send_message(
+        message.chat.id,
+        "Главное меню",
+        reply_markup=get_main_menu(message.chat.id),
     )
 
 
