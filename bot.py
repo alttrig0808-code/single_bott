@@ -1,4 +1,5 @@
 import datetime
+import json
 import os
 import sqlite3
 import struct
@@ -9,12 +10,6 @@ import zlib
 import telebot
 from flask import Flask, jsonify
 from telebot import types
-
-try:
-    from dotenv import load_dotenv
-except ImportError:
-    load_dotenv = None
-
 
 def load_env_file(path=".env"):
     if not os.path.exists(path):
@@ -30,14 +25,32 @@ def load_env_file(path=".env"):
             os.environ.setdefault(key, value)
 
 
-if load_dotenv:
-    load_dotenv()
-else:
-    load_env_file()
+def _load_env():
+    try:
+        from dotenv import load_dotenv as _load_dotenv
+    except ImportError:
+        load_env_file()
+        return
+    _load_dotenv()
+
+
+_load_env()
 
 
 TOKEN = os.getenv("TELEGRAM_TOKEN", "YOUR_TOKEN").strip()
-ADMIN_ID = int(os.getenv("ADMIN_ID", "123456789"))
+
+
+def _parse_int_env(name, default):
+    raw = os.getenv(name)
+    if not raw:
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return default
+
+
+OWNER_ID = _parse_int_env("OWNER_ID", _parse_int_env("ADMIN_ID", 0))
 DB_PATH = os.getenv("BOT_DB_PATH", "bot.db")
 MASTER_CONTACT = os.getenv("MASTER_CONTACT", "Контакты мастера пока не указаны")
 PORTFOLIO_DIR = os.getenv("PORTFOLIO_DIR", "portfolio_examples")
@@ -54,6 +67,8 @@ app = Flask(__name__)
 db_lock = threading.Lock()
 user_data = {}
 admin_states = {}
+client_states = {}
+nav_stacks = {}
 
 SERVICE_CATALOG = {
     "cosmo": {
@@ -244,6 +259,39 @@ def init_db():
             )
             """
         )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS admins (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                added_by INTEGER,
+                added_at TEXT
+            )
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS client_profiles (
+                user_id INTEGER PRIMARY KEY,
+                client_name TEXT,
+                client_username TEXT,
+                allergies TEXT,
+                preferences TEXT,
+                extra_notes TEXT,
+                updated_at TEXT
+            )
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tg_users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                full_name TEXT,
+                last_seen_at TEXT
+            )
+            """
+        )
         conn.commit()
 
     ensure_column("bookings", "end_time", "TEXT")
@@ -293,8 +341,297 @@ def ensure_default_settings():
         set_setting("master_reminders_enabled", "1")
 
 
+def get_admin_user_ids():
+    ids = set()
+    if OWNER_ID:
+        ids.add(OWNER_ID)
+    with db_lock:
+        cursor.execute("SELECT user_id FROM admins")
+        for row in cursor.fetchall():
+            ids.add(row[0])
+    return ids
+
+
 def is_admin(user_id):
-    return user_id == ADMIN_ID
+    if not user_id:
+        return False
+    if OWNER_ID and user_id == OWNER_ID:
+        return True
+    with db_lock:
+        cursor.execute("SELECT 1 FROM admins WHERE user_id=?", (user_id,))
+        return cursor.fetchone() is not None
+
+
+def is_owner(user_id):
+    return bool(OWNER_ID) and user_id == OWNER_ID
+
+
+def add_admin_record(user_id, username, added_by):
+    with db_lock:
+        cursor.execute(
+            """
+            INSERT INTO admins(user_id, username, added_by, added_at)
+            VALUES(?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username=excluded.username,
+                added_by=excluded.added_by,
+                added_at=excluded.added_at
+            """,
+            (
+                user_id,
+                username,
+                added_by,
+                datetime.datetime.now().isoformat(timespec="seconds"),
+            ),
+        )
+        conn.commit()
+
+
+def remove_admin_record(user_id):
+    with db_lock:
+        cursor.execute("DELETE FROM admins WHERE user_id=?", (user_id,))
+        conn.commit()
+
+
+def list_admin_records():
+    with db_lock:
+        cursor.execute(
+            "SELECT user_id, username FROM admins ORDER BY added_at"
+        )
+        return cursor.fetchall()
+
+
+def remember_tg_user(user):
+    if not user or not user.id:
+        return
+    full_name = getattr(user, "full_name", None) or " ".join(
+        filter(None, [getattr(user, "first_name", None), getattr(user, "last_name", None)])
+    ).strip()
+    with db_lock:
+        cursor.execute(
+            """
+            INSERT INTO tg_users(user_id, username, full_name, last_seen_at)
+            VALUES(?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username=excluded.username,
+                full_name=excluded.full_name,
+                last_seen_at=excluded.last_seen_at
+            """,
+            (
+                user.id,
+                getattr(user, "username", None),
+                full_name or None,
+                datetime.datetime.now().isoformat(timespec="seconds"),
+            ),
+        )
+        conn.commit()
+
+
+def find_tg_user_by_username(username):
+    if not username:
+        return None
+    handle = username.lstrip("@").strip().lower()
+    if not handle:
+        return None
+    with db_lock:
+        cursor.execute(
+            "SELECT user_id, username, full_name FROM tg_users WHERE LOWER(username)=?",
+            (handle,),
+        )
+        row = cursor.fetchone()
+    if row:
+        return row
+    with db_lock:
+        cursor.execute(
+            """
+            SELECT user_id, client_username, client_name
+            FROM bookings
+            WHERE LOWER(client_username)=?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (handle,),
+        )
+        return cursor.fetchone()
+
+
+def get_client_profile(user_id):
+    with db_lock:
+        cursor.execute(
+            """
+            SELECT client_name, client_username, allergies, preferences, extra_notes, updated_at
+            FROM client_profiles
+            WHERE user_id=?
+            """,
+            (user_id,),
+        )
+        return cursor.fetchone()
+
+
+def upsert_client_profile(user_id, client_name, client_username, allergies, preferences, extra_notes):
+    with db_lock:
+        cursor.execute(
+            """
+            INSERT INTO client_profiles(
+                user_id, client_name, client_username, allergies, preferences, extra_notes, updated_at
+            )
+            VALUES(?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                client_name=excluded.client_name,
+                client_username=excluded.client_username,
+                allergies=COALESCE(excluded.allergies, client_profiles.allergies),
+                preferences=COALESCE(excluded.preferences, client_profiles.preferences),
+                extra_notes=COALESCE(excluded.extra_notes, client_profiles.extra_notes),
+                updated_at=excluded.updated_at
+            """,
+            (
+                user_id,
+                client_name,
+                client_username,
+                allergies,
+                preferences,
+                extra_notes,
+                datetime.datetime.now().isoformat(timespec="seconds"),
+            ),
+        )
+        conn.commit()
+
+
+def get_profile_questionnaire_markup():
+    markup = types.InlineKeyboardMarkup()
+    markup.row(
+        types.InlineKeyboardButton("Заполнить", callback_data="profile_fill_start"),
+        types.InlineKeyboardButton("Пропустить", callback_data="profile_fill_skip"),
+    )
+    return markup
+
+
+def get_profile_skip_markup(step):
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("Пропустить", callback_data=f"profile_skip_{step}"))
+    return markup
+
+
+def send_profile_questionnaire_prompt(user_id):
+    profile = get_client_profile(user_id)
+    if profile and any(profile[2:5]):
+        text = (
+            "Мастер уже знает ваши предпочтения. Хотите обновить ответы перед визитом?"
+        )
+    else:
+        text = (
+            "Чтобы мастер заранее подготовился — пара коротких вопросов:\n"
+            "аллергии, предпочтения по процедуре и любые комментарии."
+        )
+    try:
+        bot.send_message(user_id, text, reply_markup=get_profile_questionnaire_markup())
+    except Exception:
+        pass
+
+
+def _advance_profile_flow(user_id, chat_id, step, value, source_user=None):
+    state = client_states.setdefault(user_id, {})
+    if step == "allergies":
+        state["allergies"] = value
+        state["flow"] = "profile_preferences"
+        bot.send_message(
+            chat_id,
+            "2/3. Особые предпочтения по процедуре или нюансы, которые важно учесть?",
+            reply_markup=get_profile_skip_markup("preferences"),
+        )
+        return
+    if step == "preferences":
+        state["preferences"] = value
+        state["flow"] = "profile_extra"
+        bot.send_message(
+            chat_id,
+            "3/3. Что-то ещё, что мастеру стоит знать?",
+            reply_markup=get_profile_skip_markup("extra"),
+        )
+        return
+    if step == "extra":
+        state["extra"] = value
+        full_name = getattr(source_user, "full_name", None)
+        username = getattr(source_user, "username", None)
+        upsert_client_profile(
+            user_id,
+            full_name,
+            username,
+            state.get("allergies"),
+            state.get("preferences"),
+            state.get("extra"),
+        )
+        client_states.pop(user_id, None)
+        bot.send_message(chat_id, "Спасибо, записал! Мастер увидит ответы перед визитом.")
+        return
+
+
+def format_client_profile(profile):
+    if not profile:
+        return "Анкета не заполнена."
+    _, _, allergies, preferences, extra, updated_at = profile
+    lines = []
+    lines.append(f"Аллергии / противопоказания: {allergies or '—'}")
+    lines.append(f"Предпочтения: {preferences or '—'}")
+    lines.append(f"Прочее: {extra or '—'}")
+    if updated_at:
+        lines.append(f"Обновлено: {updated_at}")
+    return "\n".join(lines)
+
+
+def flush_step_msgs(user_id, chat_id):
+    if user_id not in user_data:
+        return
+    msgs = user_data[user_id].pop("_step_msgs", [])
+    for mid in msgs:
+        try:
+            bot.delete_message(chat_id, mid)
+        except Exception:
+            pass
+
+
+def add_step_msg(user_id, msg_id):
+    if user_id not in user_data:
+        user_data[user_id] = {}
+    user_data[user_id].setdefault("_step_msgs", []).append(msg_id)
+
+
+admin_action_messages = {}
+admin_action_lock = threading.Lock()
+
+
+def notify_all_admins(text, reply_markup=None, exclude=None, action_key=None):
+    exclude_ids = set(exclude or [])
+    delivered = []
+    for admin_user_id in get_admin_user_ids():
+        if admin_user_id in exclude_ids:
+            continue
+        try:
+            sent = bot.send_message(admin_user_id, text, reply_markup=reply_markup)
+            delivered.append((admin_user_id, sent.message_id))
+        except Exception:
+            pass
+    if action_key and reply_markup is not None:
+        with admin_action_lock:
+            admin_action_messages[action_key] = delivered
+    return delivered
+
+
+def lock_admin_action(action_key, acted_by_user_id, resolution_text):
+    with admin_action_lock:
+        entries = admin_action_messages.pop(action_key, [])
+    for chat_id, msg_id in entries:
+        if chat_id == acted_by_user_id:
+            continue
+        try:
+            bot.edit_message_reply_markup(chat_id, msg_id, reply_markup=None)
+        except Exception:
+            pass
+        if resolution_text:
+            try:
+                bot.send_message(chat_id, resolution_text)
+            except Exception:
+                pass
 
 
 def parse_time_to_minutes(value):
@@ -403,19 +740,148 @@ def next_days_markup(prefix, days=7, include_back=False, back_cb="admin_menu"):
 
 def get_main_menu(user_id):
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    markup.add("Выбрать услугу", "Мои записи")
+    markup.add("Выбрать услугу")
     if is_admin(user_id):
-        markup.add("Все записи", "Админка")
+        markup.add("Админка")
     return markup
 
 
-def get_admin_menu():
+def get_admin_menu(user_id=None):
     markup = types.InlineKeyboardMarkup()
     markup.add(types.InlineKeyboardButton("График", callback_data="admin_schedule"))
     markup.add(types.InlineKeyboardButton("Календарь записей", callback_data="admin_bookings_calendar"))
+    markup.add(types.InlineKeyboardButton("Записи о клиентах", callback_data="admin_clients"))
     markup.add(types.InlineKeyboardButton("Настройки", callback_data="admin_settings"))
     markup.add(types.InlineKeyboardButton("Статистика", callback_data="admin_stats"))
     markup.add(types.InlineKeyboardButton("Закрыть дату", callback_data="admin_close_date"))
+    if user_id is None or is_owner(user_id):
+        markup.add(types.InlineKeyboardButton("Админы", callback_data="admin_admins"))
+    return markup
+
+
+def list_known_clients(query=None, limit=50):
+    sql = (
+        """
+        SELECT user_id,
+               COALESCE(MAX(client_username), NULL) AS username,
+               COALESCE(MAX(client_name), NULL) AS full_name,
+               COUNT(*) AS total
+        FROM bookings
+        WHERE user_id IS NOT NULL
+        """
+    )
+    params = []
+    if query:
+        sql += " AND (LOWER(COALESCE(client_username, '')) LIKE ? OR LOWER(COALESCE(client_name, '')) LIKE ?)"
+        like = f"%{query.lower().lstrip('@')}%"
+        params.extend([like, like])
+    sql += " GROUP BY user_id ORDER BY MAX(date) DESC, MAX(time) DESC LIMIT ?"
+    params.append(limit)
+    with db_lock:
+        cursor.execute(sql, params)
+        return cursor.fetchall()
+
+
+def get_clients_list_markup(query=None):
+    markup = types.InlineKeyboardMarkup()
+    rows = list_known_clients(query=query)
+    if not rows:
+        markup.add(types.InlineKeyboardButton("Ничего не найдено", callback_data="noop"))
+    else:
+        for client_user_id, username, full_name, total in rows:
+            label = f"@{username}" if username else (full_name or f"ID {client_user_id}")
+            markup.add(
+                types.InlineKeyboardButton(
+                    f"{label} · {total}",
+                    callback_data=f"client_card_{client_user_id}",
+                )
+            )
+    markup.row(
+        types.InlineKeyboardButton("Поиск", callback_data="client_search"),
+        types.InlineKeyboardButton("Назад", callback_data="admin_menu"),
+    )
+    return markup
+
+
+def get_client_card_markup(target_user_id):
+    markup = types.InlineKeyboardMarkup()
+    markup.row(
+        types.InlineKeyboardButton("Заметка", callback_data=f"client_note_{target_user_id}"),
+        types.InlineKeyboardButton("Все записи", callback_data=f"client_history_{target_user_id}"),
+    )
+    markup.add(types.InlineKeyboardButton("Заблокировать / разблокировать", callback_data=f"client_block_{target_user_id}"))
+    markup.add(types.InlineKeyboardButton("Назад к списку", callback_data="admin_clients"))
+    return markup
+
+
+def render_client_card(chat_id, target_user_id):
+    profile = get_client_profile(target_user_id)
+    note, is_blocked = get_client_note(target_user_id)
+    with db_lock:
+        cursor.execute(
+            """
+            SELECT client_username, client_name, COUNT(*),
+                   MAX(date || ' ' || COALESCE(time, ''))
+            FROM bookings
+            WHERE user_id=?
+            """,
+            (target_user_id,),
+        )
+        meta = cursor.fetchone()
+    username = (meta[0] if meta else None) or (profile[1] if profile else None)
+    full_name = (meta[1] if meta else None) or (profile[0] if profile else None) or "не указано"
+    total = meta[2] if meta else 0
+    last_visit = meta[3] if meta and meta[3] else "—"
+    parts = [
+        f"Клиент: {full_name}",
+        f"Username: @{username}" if username else "Username: не указан",
+        f"Telegram ID: {target_user_id}",
+        f"Всего записей: {total}",
+        f"Последняя запись: {last_visit}",
+        "",
+        "Анкета:",
+        format_client_profile(profile),
+        "",
+        f"Заметка: {note or '—'}",
+        f"Ограничен: {'да' if is_blocked else 'нет'}",
+    ]
+    bot.send_message(chat_id, "\n".join(parts), reply_markup=get_client_card_markup(target_user_id))
+
+
+def render_client_history(chat_id, target_user_id, limit=10):
+    with db_lock:
+        cursor.execute(
+            """
+            SELECT id, service, date, time, end_time, status
+            FROM bookings
+            WHERE user_id=?
+            ORDER BY date DESC, time DESC
+            LIMIT ?
+            """,
+            (target_user_id, limit),
+        )
+        rows = cursor.fetchall()
+    if not rows:
+        bot.send_message(chat_id, "Записей нет")
+        return
+    lines = [f"Последние {len(rows)} записей:"]
+    for booking_id, service, date_value, start, end, status in rows:
+        lines.append(f"#{booking_id} {date_value} {start}–{end or start} | {service} | {status_label(status)}")
+    bot.send_message(chat_id, "\n".join(lines))
+
+
+def get_admins_management_markup():
+    markup = types.InlineKeyboardMarkup()
+    for admin_user_id, username in list_admin_records():
+        label = f"@{username}" if username else f"ID {admin_user_id}"
+        markup.add(
+            types.InlineKeyboardButton(
+                f"{label} ✕",
+                callback_data=f"admin_remove_{admin_user_id}",
+            )
+        )
+    markup.add(types.InlineKeyboardButton("Добавить админа", callback_data="admin_add"))
+    markup.add(types.InlineKeyboardButton("Назад", callback_data="admin_menu"))
     return markup
 
 
@@ -450,21 +916,35 @@ def get_template_config():
     start = get_setting("template_start")
     end = get_setting("template_end")
     session_minutes = get_setting("template_session_minutes")
-    if not (start and end and session_minutes):
+    blocks_raw = get_setting("template_blocks")
+    blocks = None
+    if blocks_raw:
+        try:
+            parsed = json.loads(blocks_raw)
+            if isinstance(parsed, list):
+                blocks = parsed
+        except (TypeError, ValueError):
+            blocks = None
+    if not (start and end):
+        return None
+    if blocks is None and not session_minutes:
         return None
     return {
         "start": start,
         "end": end,
-        "session_minutes": int(session_minutes),
+        "session_minutes": int(session_minutes) if session_minutes else None,
+        "blocks": blocks,
     }
 
 
-def build_template_slots(start_time, end_time, session_minutes):
+def build_template_slots(start_time, end_time, session_minutes=None, blocks=None):
+    if blocks is not None:
+        return build_manual_timeline(start_time, end_time, blocks)
     start_minutes = parse_time_to_minutes(start_time)
     end_minutes = parse_time_to_minutes(end_time)
     if start_minutes is None or end_minutes is None:
         return None
-    if end_minutes <= start_minutes or session_minutes <= 0:
+    if not session_minutes or end_minutes <= start_minutes or session_minutes <= 0:
         return None
 
     slots = []
@@ -488,6 +968,17 @@ def build_template_slots(start_time, end_time, session_minutes):
         "unused_minutes": end_minutes - current,
         "overflow_minutes": 0,
     }
+
+
+def schedule_from_template(template):
+    if not template:
+        return None
+    return build_template_slots(
+        template["start"],
+        template["end"],
+        session_minutes=template.get("session_minutes"),
+        blocks=template.get("blocks"),
+    )
 
 
 def build_manual_timeline(shift_start, shift_end, blocks):
@@ -606,9 +1097,7 @@ def ensure_template_schedule_for_date(date_value):
     if not template:
         return
 
-    schedule = build_template_slots(
-        template["start"], template["end"], template["session_minutes"]
-    )
+    schedule = schedule_from_template(template)
     if not schedule:
         return
 
@@ -655,99 +1144,200 @@ def get_available_slot_count(date_value):
     return count
 
 
-def get_available_dates_map(year, month):
+CALENDAR_WINDOW_MONTHS = 12
+RU_MONTHS = [
+    "январь",
+    "февраль",
+    "март",
+    "апрель",
+    "май",
+    "июнь",
+    "июль",
+    "август",
+    "сентябрь",
+    "октябрь",
+    "ноябрь",
+    "декабрь",
+]
+RU_WEEKDAYS_SHORT = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+
+
+def calendar_window_bounds(today=None):
+    today = today or datetime.date.today()
+    start = today.replace(day=1)
+    end_year = start.year + (start.month - 1 + CALENDAR_WINDOW_MONTHS - 1) // 12
+    end_month = (start.month - 1 + CALENDAR_WINDOW_MONTHS - 1) % 12 + 1
+    end = datetime.date(end_year, end_month, 1)
+    return start, end
+
+
+def is_month_in_window(year, month, today=None):
+    start, end = calendar_window_bounds(today)
+    target = datetime.date(year, month, 1)
+    return start <= target <= end
+
+
+def shift_month(year, month, delta):
+    total = (year * 12 + (month - 1)) + delta
+    return total // 12, total % 12 + 1
+
+
+def get_day_free_slots(date_value):
+    with db_lock:
+        cursor.execute(
+            """
+            SELECT start_time, end_time
+            FROM day_slots
+            WHERE date=? AND is_break=0 AND is_booked=0 AND is_closed=0
+            ORDER BY start_time
+            """,
+            (date_value,),
+        )
+        return cursor.fetchall()
+
+
+def date_has_enough_time(date_value, service_duration, today=None):
+    if not service_duration:
+        return True
+    today = today or datetime.datetime.now()
+    for start, end in get_day_free_slots(date_value):
+        if parse_time_to_minutes(end) - parse_time_to_minutes(start) < service_duration:
+            continue
+        appointment_at = datetime.datetime.strptime(f"{date_value} {start}", "%Y-%m-%d %H:%M")
+        if appointment_at - today < datetime.timedelta(hours=24):
+            continue
+        return True
+    return False
+
+
+def get_available_dates_map(year, month, service_duration=None):
     result = {}
-    template = get_template_config()
+    today = datetime.date.today()
+    now = datetime.datetime.now()
     for day in range(1, 32):
         try:
             current = datetime.date(year, month, day)
         except ValueError:
             continue
-        if current < datetime.date.today():
+        if current < today:
             continue
-
-        with db_lock:
-            cursor.execute(
-                """
-                SELECT COUNT(*)
-                FROM day_slots
-                WHERE date=? AND is_break=0 AND is_booked=0 AND is_closed=0
-                """,
-                (current.isoformat(),),
+        free_slots = get_day_free_slots(current.isoformat())
+        if not free_slots:
+            continue
+        usable = 0
+        for start, end in free_slots:
+            if service_duration and parse_time_to_minutes(end) - parse_time_to_minutes(start) < service_duration:
+                continue
+            appointment_at = datetime.datetime.strptime(
+                f"{current.isoformat()} {start}", "%Y-%m-%d %H:%M"
             )
-            count = cursor.fetchone()[0]
-
-        if count == 0 and template:
-            generated = build_template_slots(
-                template["start"], template["end"], template["session_minutes"]
-            )
-            count = len(generated["slots"]) if generated else 0
-
-        if count:
-            result[day] = count
+            if appointment_at - now < datetime.timedelta(hours=24):
+                continue
+            usable += 1
+        if usable:
+            result[day] = usable
     return result
 
 
-def get_calendar(year, month):
-    markup = types.InlineKeyboardMarkup(row_width=4)
-    available_map = get_available_dates_map(year, month)
-    buttons = []
-    for day in range(1, 32):
-        try:
-            current = datetime.date(year, month, day)
-        except ValueError:
-            continue
+def get_calendar(year, month, service_duration=None):
+    markup = types.InlineKeyboardMarkup(row_width=7)
+    today = datetime.date.today()
+    start_window, end_window = calendar_window_bounds(today)
 
-        if current < datetime.date.today():
-            buttons.append(
-                types.InlineKeyboardButton(str(day), callback_data="noop")
-            )
-            continue
-
-        count = available_map.get(day, 0)
-        label = f"{day} ({count})" if count else str(day)
-        callback = (
-            f"date_{current.isoformat()}" if count else "no_slots_day"
-        )
-        buttons.append(types.InlineKeyboardButton(label, callback_data=callback))
-
-    markup.add(*buttons)
+    header_label = f"{RU_MONTHS[month - 1].capitalize()} {year}"
+    can_prev = datetime.date(year, month, 1) > start_window
+    can_next = datetime.date(year, month, 1) < end_window
+    prev_year, prev_month = shift_month(year, month, -1)
+    next_year, next_month = shift_month(year, month, 1)
     markup.row(
-        types.InlineKeyboardButton("<", callback_data=f"prev_{year}_{month}"),
-        types.InlineKeyboardButton(">", callback_data=f"next_{year}_{month}"),
+        types.InlineKeyboardButton(
+            "‹" if can_prev else " ",
+            callback_data=f"prev_{prev_year}_{prev_month}" if can_prev else "noop",
+        ),
+        types.InlineKeyboardButton(header_label, callback_data="noop"),
+        types.InlineKeyboardButton(
+            "›" if can_next else " ",
+            callback_data=f"next_{next_year}_{next_month}" if can_next else "noop",
+        ),
     )
+    markup.row(*[types.InlineKeyboardButton(d, callback_data="noop") for d in RU_WEEKDAYS_SHORT])
+
+    available_map = get_available_dates_map(year, month, service_duration=service_duration)
+    first_day = datetime.date(year, month, 1)
+    leading_blanks = first_day.weekday()
+    last_day = (
+        (datetime.date(year + (1 if month == 12 else 0), 1 if month == 12 else month + 1, 1)
+         - datetime.timedelta(days=1)).day
+    )
+
+    cells = [types.InlineKeyboardButton(" ", callback_data="noop") for _ in range(leading_blanks)]
+    for day in range(1, last_day + 1):
+        current = datetime.date(year, month, day)
+        if current < today:
+            cells.append(types.InlineKeyboardButton(f"{day}❌", callback_data="noop"))
+            continue
+        count = available_map.get(day, 0)
+        if count:
+            cells.append(
+                types.InlineKeyboardButton(
+                    f"{day} ({count})",
+                    callback_data=f"date_{current.isoformat()}",
+                )
+            )
+        else:
+            cells.append(types.InlineKeyboardButton(f"{day}❌", callback_data="no_slots_day"))
+
+    while len(cells) % 7:
+        cells.append(types.InlineKeyboardButton(" ", callback_data="noop"))
+
+    for i in range(0, len(cells), 7):
+        markup.row(*cells[i:i + 7])
+
     markup.add(types.InlineKeyboardButton("Назад", callback_data="back_services"))
     return markup
+
+
+def cleanup_old_day_slots(today=None):
+    today = today or datetime.date.today().isoformat()
+    with db_lock:
+        cursor.execute(
+            """
+            DELETE FROM day_slots
+            WHERE date < ?
+              AND is_booked = 0
+            """,
+            (today,),
+        )
+        conn.commit()
 
 
 def get_time_slots_markup(date_value, user_id=None):
     markup = types.InlineKeyboardMarkup()
     rows = get_day_slots(date_value)
     service_title = user_data.get(user_id, {}).get("service")
-    service_key, service = service_by_title(service_title)
+    _service_key, service = service_by_title(service_title)
     if not rows:
         markup.add(types.InlineKeyboardButton("Назад", callback_data="back_calendar"))
         return markup
 
+    available_count = 0
     for slot_id, start, end, is_break, is_booked, is_closed, _ in rows:
-        if is_break:
+        if is_break or is_booked or is_closed:
             continue
-        label = f"{start}–{end}"
         if service and parse_time_to_minutes(end) - parse_time_to_minutes(start) < service["duration"]:
-            label += " мало времени"
-            callback = "busy"
-        elif is_less_than_24_hours(date_value, start):
-            label += " недоступно <24ч"
-            callback = "busy"
-        elif is_booked:
-            label += " занято"
-            callback = "busy"
-        elif is_closed:
-            label += " закрыто"
-            callback = "busy"
-        else:
-            callback = f"slot_{slot_id}"
-        markup.add(types.InlineKeyboardButton(label, callback_data=callback))
+            continue
+        if is_less_than_24_hours(date_value, start):
+            continue
+        markup.add(
+            types.InlineKeyboardButton(
+                f"{start}–{end}",
+                callback_data=f"slot_{slot_id}",
+            )
+        )
+        available_count += 1
+
+    if not available_count:
+        markup.add(types.InlineKeyboardButton("На эту дату нет подходящих окон", callback_data="noop"))
 
     markup.add(types.InlineKeyboardButton("Назад", callback_data="back_calendar"))
     return markup
@@ -880,7 +1470,7 @@ def get_admin_booking_actions_markup(booking_id, user_id):
 
 def get_reschedule_dates_markup(booking_id):
     return next_days_markup(
-        f"reschedule_date_{booking_id}", include_back=True, back_cb="back_my_bookings"
+        f"reschedule_date_{booking_id}", include_back=True, back_cb="client_close"
     )
 
 
@@ -965,13 +1555,27 @@ def get_portfolio_subtypes_markup(service_key):
 
 
 def get_admin_bookings_calendar(year, month):
-    markup = types.InlineKeyboardMarkup(row_width=4)
-    buttons = []
-    for day in range(1, 32):
-        try:
-            current = datetime.date(year, month, day)
-        except ValueError:
-            continue
+    markup = types.InlineKeyboardMarkup(row_width=7)
+
+    header_label = f"{RU_MONTHS[month - 1].capitalize()} {year}"
+    prev_year, prev_month = shift_month(year, month, -1)
+    next_year, next_month = shift_month(year, month, 1)
+    markup.row(
+        types.InlineKeyboardButton("‹", callback_data=f"admin_bookings_prev_{prev_year}_{prev_month}"),
+        types.InlineKeyboardButton(header_label, callback_data="noop"),
+        types.InlineKeyboardButton("›", callback_data=f"admin_bookings_next_{next_year}_{next_month}"),
+    )
+    markup.row(*[types.InlineKeyboardButton(d, callback_data="noop") for d in RU_WEEKDAYS_SHORT])
+
+    first_day = datetime.date(year, month, 1)
+    leading_blanks = first_day.weekday()
+    last_day = (
+        (datetime.date(year + (1 if month == 12 else 0), 1 if month == 12 else month + 1, 1)
+         - datetime.timedelta(days=1)).day
+    )
+    cells = [types.InlineKeyboardButton(" ", callback_data="noop") for _ in range(leading_blanks)]
+    for day in range(1, last_day + 1):
+        current = datetime.date(year, month, day)
         current_iso = current.isoformat()
         with db_lock:
             cursor.execute(
@@ -985,13 +1589,13 @@ def get_admin_bookings_calendar(year, month):
             count = cursor.fetchone()[0]
         label = f"{day} ({count})" if count else str(day)
         callback = f"admin_bookings_date_{current_iso}" if count else "admin_no_bookings_day"
-        buttons.append(types.InlineKeyboardButton(label, callback_data=callback))
+        cells.append(types.InlineKeyboardButton(label, callback_data=callback))
 
-    markup.add(*buttons)
-    markup.row(
-        types.InlineKeyboardButton("<", callback_data=f"admin_bookings_prev_{year}_{month}"),
-        types.InlineKeyboardButton(">", callback_data=f"admin_bookings_next_{year}_{month}"),
-    )
+    while len(cells) % 7:
+        cells.append(types.InlineKeyboardButton(" ", callback_data="noop"))
+    for i in range(0, len(cells), 7):
+        markup.row(*cells[i:i + 7])
+
     markup.add(types.InlineKeyboardButton("Назад", callback_data="admin_menu"))
     return markup
 
@@ -1123,8 +1727,7 @@ def notify_admin_new_booking(
     booking_id, user_id, client_name, client_username, service, date_value, start, end, contact
 ):
     username = f"@{client_username}" if client_username else "не указан"
-    bot.send_message(
-        ADMIN_ID,
+    notify_all_admins(
         (
             "Новая заявка на запись\n"
             f"#{booking_id} | клиент: {client_name} | {username} | ID {user_id}\n"
@@ -1132,12 +1735,12 @@ def notify_admin_new_booking(
             f"Контакт: {contact}"
         ),
         reply_markup=get_admin_booking_decision_markup(booking_id),
+        action_key=f"booking:{booking_id}",
     )
 
 
 def notify_admin_reschedule_request(request_id, booking_id, user_id, service, old_info, new_info):
-    bot.send_message(
-        ADMIN_ID,
+    notify_all_admins(
         (
             "Заявка на перенос записи\n"
             f"Запись #{booking_id}, заявка #{request_id}, клиент: {user_id}\n"
@@ -1146,11 +1749,12 @@ def notify_admin_reschedule_request(request_id, booking_id, user_id, service, ol
             f"Стало: {new_info}"
         ),
         reply_markup=get_admin_reschedule_decision_markup(request_id),
+        action_key=f"reschedule:{request_id}",
     )
 
 
-def open_admin_menu(chat_id):
-    bot.send_message(chat_id, "Админка", reply_markup=get_admin_menu())
+def open_admin_menu(chat_id, user_id=None):
+    bot.send_message(chat_id, "Админка", reply_markup=get_admin_menu(user_id or chat_id))
 
 
 def open_schedule_menu(chat_id):
@@ -1163,9 +1767,7 @@ def show_template(chat_id):
         bot.send_message(chat_id, "Шаблон еще не настроен", reply_markup=get_schedule_menu())
         return
 
-    schedule = build_template_slots(
-        template["start"], template["end"], template["session_minutes"]
-    )
+    schedule = schedule_from_template(template)
     bot.send_message(
         chat_id,
         format_schedule_preview(schedule, "Текущий шаблон"),
@@ -1189,6 +1791,78 @@ def get_template_duration_markup():
         )
     markup.add(types.InlineKeyboardButton("Назад", callback_data="admin_schedule"))
     return markup
+
+
+def get_template_builder_markup():
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    for duration in WORK_DURATIONS:
+        markup.add(
+            types.InlineKeyboardButton(
+                f"Сеанс {minutes_label(duration)}",
+                callback_data=f"manual_work_{duration}",
+            )
+        )
+    for duration in BREAK_DURATIONS:
+        markup.add(
+            types.InlineKeyboardButton(
+                f"Перерыв {minutes_label(duration)}",
+                callback_data=f"manual_break_{duration}",
+            )
+        )
+    markup.row(
+        types.InlineKeyboardButton("Отменить последний", callback_data="manual_undo"),
+        types.InlineKeyboardButton("Удалить блок", callback_data="manual_remove_menu"),
+    )
+    markup.add(types.InlineKeyboardButton("Сохранить шаблон", callback_data="template_save_blocks"))
+    markup.add(types.InlineKeyboardButton("Сбросить", callback_data="manual_reset"))
+    return markup
+
+
+def get_template_apply_markup():
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("Применить на неделю", callback_data="template_apply_week"))
+    markup.add(types.InlineKeyboardButton("Применить на месяц", callback_data="template_apply_month"))
+    markup.add(types.InlineKeyboardButton("Готово", callback_data="admin_schedule"))
+    return markup
+
+
+def apply_template_to_range(template, days, today=None):
+    if not template:
+        return {"applied": [], "skipped": []}
+    today = today or datetime.date.today()
+    schedule = schedule_from_template(template)
+    if not schedule:
+        return {"applied": [], "skipped": []}
+    applied = []
+    skipped = []
+    for offset in range(days):
+        target = today + datetime.timedelta(days=offset)
+        date_value = target.isoformat()
+        if has_bookings_on_date(date_value):
+            skipped.append((date_value, "есть записи"))
+            continue
+        with db_lock:
+            cursor.execute(
+                "SELECT COUNT(*) FROM day_slots WHERE date=? AND source_mode='manual'",
+                (date_value,),
+            )
+            manual_count = cursor.fetchone()[0]
+        if manual_count:
+            skipped.append((date_value, "ручной график"))
+            continue
+        delete_day_slots(date_value)
+        with db_lock:
+            for slot in schedule["slots"]:
+                cursor.execute(
+                    """
+                    INSERT INTO day_slots(date, start_time, end_time, is_break, is_booked, is_closed, source_mode)
+                    VALUES (?, ?, ?, ?, 0, 0, 'template')
+                    """,
+                    (date_value, slot["start"], slot["end"], 1 if slot["type"] == "break" else 0),
+                )
+            conn.commit()
+        applied.append(date_value)
+    return {"applied": applied, "skipped": skipped}
 
 
 def get_create_day_mode_markup(date_value):
@@ -1238,10 +1912,7 @@ def get_manual_builder_markup():
         types.InlineKeyboardButton("Отменить последний", callback_data="manual_undo"),
         types.InlineKeyboardButton("Удалить блок", callback_data="manual_remove_menu"),
     )
-    markup.row(
-        types.InlineKeyboardButton("Показать итог", callback_data="manual_preview"),
-        types.InlineKeyboardButton("Создать график", callback_data="manual_save"),
-    )
+    markup.add(types.InlineKeyboardButton("Создать график", callback_data="manual_save"))
     markup.add(types.InlineKeyboardButton("Сбросить", callback_data="manual_reset"))
     return markup
 
@@ -1272,7 +1943,34 @@ def get_manual_remove_markup(blocks):
     return markup
 
 
-def render_manual_builder(chat_id, user_id, extra_text=None):
+def _delete_msg_safe(chat_id, msg_id):
+    if not msg_id:
+        return
+    try:
+        bot.delete_message(chat_id, msg_id)
+    except Exception:
+        pass
+
+
+def _render_day_view(chat_id, user_id, date_value, source_message=None):
+    state = admin_states.setdefault(user_id, {})
+    _delete_msg_safe(chat_id, state.pop("day_prompt_msg_id", None))
+    if source_message is not None:
+        _delete_msg_safe(chat_id, source_message.message_id)
+    text = format_day_view(date_value)
+    markup = get_day_edit_markup(date_value)
+    day_view_msg_id = state.get("day_view_msg_id")
+    if day_view_msg_id:
+        try:
+            bot.edit_message_text(text, chat_id, day_view_msg_id, reply_markup=markup)
+            return
+        except Exception:
+            _delete_msg_safe(chat_id, day_view_msg_id)
+    sent = bot.send_message(chat_id, text, reply_markup=markup)
+    state["day_view_msg_id"] = sent.message_id
+
+
+def render_manual_builder(chat_id, user_id, extra_text=None, markup=None):
     state = admin_states[user_id]
     schedule = build_manual_timeline(
         state["shift_start"], state["shift_end"], state["blocks"]
@@ -1280,7 +1978,19 @@ def render_manual_builder(chat_id, user_id, extra_text=None):
     text = format_schedule_preview(schedule, f"Конструктор дня {state['date']}")
     if extra_text:
         text = f"{extra_text}\n\n{text}"
-    bot.send_message(chat_id, text, reply_markup=get_manual_builder_markup())
+    markup = markup or get_manual_builder_markup()
+    builder_msg_id = state.get("builder_msg_id")
+    if builder_msg_id:
+        try:
+            bot.edit_message_text(text, chat_id, builder_msg_id, reply_markup=markup)
+            return
+        except Exception:
+            try:
+                bot.delete_message(chat_id, builder_msg_id)
+            except Exception:
+                pass
+    sent = bot.send_message(chat_id, text, reply_markup=markup)
+    state["builder_msg_id"] = sent.message_id
 
 
 def save_manual_schedule(user_id):
@@ -1300,6 +2010,7 @@ def get_contact_value(message):
 
 @bot.message_handler(commands=["start"])
 def start(message):
+    remember_tg_user(message.from_user)
     bot.send_message(
         message.chat.id, "Главное меню", reply_markup=get_main_menu(message.chat.id)
     )
@@ -1317,74 +2028,32 @@ def choose_service(message):
     bot.send_message(message.chat.id, "Выберите услугу", reply_markup=markup)
 
 
-@bot.message_handler(func=lambda m: m.text == "Мои записи")
-def my_bookings(message):
-    with db_lock:
-        cursor.execute(
-            """
-            SELECT id, service, date, time, end_time, status
-            FROM bookings
-            WHERE user_id=? AND status != 'cancelled'
-            ORDER BY date, time
-            """,
-            (message.chat.id,),
-        )
-        rows = cursor.fetchall()
-
-    if not rows:
-        bot.send_message(message.chat.id, "Нет записей")
-        return
-
-    for row in rows:
-        bot.send_message(
-            message.chat.id,
-            (
-                f"{row[1]} | {row[2]} | {row[3]}–{row[4] or row[3]}\n"
-                f"Статус: {status_label(row[5])}"
-            ),
-            reply_markup=get_user_booking_markup(row[0], row[5]),
-        )
-
-
-@bot.message_handler(func=lambda m: m.text == "Все записи")
-def all_bookings(message):
-    if not is_admin(message.chat.id):
-        return
-
-    with db_lock:
-        cursor.execute(
-            """
-            SELECT id, service, date, time, end_time, contact, status
-            FROM bookings
-            ORDER BY date, time
-            """
-        )
-        rows = cursor.fetchall()
-
-    if not rows:
-        bot.send_message(message.chat.id, "Записей пока нет")
-        return
-
-    for row in rows:
-        bot.send_message(
-            message.chat.id,
-            (
-                f"#{row[0]} | {row[1]} | {row[2]} | {row[3]}–{row[4] or row[3]} "
-                f"| {row[5]} | {status_label(row[6])}"
-            ),
-        )
-
-
 @bot.message_handler(func=lambda m: m.text == "Админка")
 def admin_menu_entry(message):
+    remember_tg_user(message.from_user)
     if not is_admin(message.chat.id):
         return
-    open_admin_menu(message.chat.id)
+    open_admin_menu(message.chat.id, message.from_user.id)
 
 
 @bot.message_handler(content_types=["text", "contact"])
 def text_router(message):
     user_id = message.from_user.id
+    remember_tg_user(message.from_user)
+
+    if user_id in client_states and message.content_type == "text":
+        state = client_states[user_id]
+        flow = state.get("flow")
+        text_value = (message.text or "").strip() or None
+        if flow == "profile_allergies":
+            _advance_profile_flow(user_id, message.chat.id, "allergies", text_value, source_user=message.from_user)
+            return
+        if flow == "profile_preferences":
+            _advance_profile_flow(user_id, message.chat.id, "preferences", text_value, source_user=message.from_user)
+            return
+        if flow == "profile_extra":
+            _advance_profile_flow(user_id, message.chat.id, "extra", text_value, source_user=message.from_user)
+            return
 
     if is_admin(user_id) and user_id in admin_states:
         state = admin_states[user_id]
@@ -1405,12 +2074,20 @@ def text_router(message):
             if time_value is None:
                 bot.send_message(message.chat.id, "Введи время в формате HH:MM")
                 return
+            if parse_time_to_minutes(state["start"]) is not None and time_value <= parse_time_to_minutes(state["start"]):
+                bot.send_message(message.chat.id, "Конец смены должен быть позже начала")
+                return
             state["end"] = minutes_to_time(time_value)
-            state["flow"] = "template_duration"
-            bot.send_message(
+            state["shift_start"] = state["start"]
+            state["shift_end"] = state["end"]
+            state["blocks"] = []
+            state["flow"] = "template_builder"
+            state["date"] = "шаблон"
+            render_manual_builder(
                 message.chat.id,
-                "Выбери длительность одного сеанса",
-                reply_markup=get_template_duration_markup(),
+                user_id,
+                "Собери шаблон по блокам и нажми «Сохранить шаблон»",
+                markup=get_template_builder_markup(),
             )
             return
 
@@ -1456,11 +2133,7 @@ def text_router(message):
                 return
             state["date"] = date_value
             ensure_template_schedule_for_date(date_value)
-            bot.send_message(
-                message.chat.id,
-                format_day_view(date_value),
-                reply_markup=get_day_edit_markup(date_value),
-            )
+            _render_day_view(message.chat.id, user_id, date_value, message)
             return
 
         if flow == "edit_add_slot":
@@ -1496,11 +2169,7 @@ def text_router(message):
                     conn.commit()
 
             state["flow"] = "edit_day_input"
-            bot.send_message(
-                message.chat.id,
-                format_day_view(date_value),
-                reply_markup=get_day_edit_markup(date_value),
-            )
+            _render_day_view(message.chat.id, user_id, date_value, message)
             return
 
         if flow == "edit_add_break":
@@ -1528,11 +2197,7 @@ def text_router(message):
                 conn.commit()
 
             state["flow"] = "edit_day_input"
-            bot.send_message(
-                message.chat.id,
-                format_day_view(date_value),
-                reply_markup=get_day_edit_markup(date_value),
-            )
+            _render_day_view(message.chat.id, user_id, date_value, message)
             return
 
         if flow == "close_date_input":
@@ -1553,7 +2218,7 @@ def text_router(message):
                 conn.commit()
             clear_admin_state(user_id)
             bot.send_message(message.chat.id, f"Дата {date_value} закрыта")
-            open_admin_menu(message.chat.id)
+            open_admin_menu(message.chat.id, user_id)
             return
 
         if flow == "client_note_input":
@@ -1561,7 +2226,59 @@ def text_router(message):
             client_name = state.get("client_name") or "Клиент"
             set_client_note(target_user_id, client_name, message.text.strip())
             clear_admin_state(user_id)
-            bot.send_message(message.chat.id, "Заметка сохранена", reply_markup=get_admin_menu())
+            bot.send_message(message.chat.id, "Заметка сохранена", reply_markup=get_admin_menu(user_id))
+            return
+
+        if flow == "admin_add_input":
+            if not is_owner(user_id):
+                clear_admin_state(user_id)
+                return
+            raw = (message.text or "").strip()
+            target_id = None
+            target_username = None
+            if raw.startswith("@") or not raw.lstrip("-").isdigit():
+                resolved = find_tg_user_by_username(raw)
+                if resolved:
+                    target_id = resolved[0]
+                    target_username = resolved[1]
+                else:
+                    bot.send_message(
+                        message.chat.id,
+                        "Не нашёл такого пользователя в базе бота. Попроси его отправить /start и пришли username снова, либо пришли числовой ID.",
+                    )
+                    return
+            else:
+                try:
+                    target_id = int(raw)
+                except ValueError:
+                    bot.send_message(message.chat.id, "Не понял. Пришли @username или числовой ID.")
+                    return
+                resolved = None
+                with db_lock:
+                    cursor.execute("SELECT username FROM tg_users WHERE user_id=?", (target_id,))
+                    row = cursor.fetchone()
+                target_username = row[0] if row else None
+            if target_id == OWNER_ID:
+                bot.send_message(message.chat.id, "Это владелец, у него уже есть все права.")
+                clear_admin_state(user_id)
+                return
+            add_admin_record(target_id, target_username, user_id)
+            clear_admin_state(user_id)
+            bot.send_message(
+                message.chat.id,
+                f"Готово. Админ добавлен: {target_id} (@{target_username})" if target_username else f"Готово. Админ добавлен: ID {target_id}",
+                reply_markup=get_admins_management_markup(),
+            )
+            return
+
+        if flow == "client_search_input":
+            query = (message.text or "").strip()
+            clear_admin_state(user_id)
+            bot.send_message(
+                message.chat.id,
+                f"Результаты поиска: {query}",
+                reply_markup=get_clients_list_markup(query=query),
+            )
             return
 
     if user_id in user_data and user_data[user_id].get("awaiting_contact"):
@@ -1635,6 +2352,15 @@ def text_router(message):
             ),
             reply_markup=get_main_menu(user_id),
         )
+        bot.send_message(
+            message.chat.id,
+            (
+                f"Заявка #{booking_id}\n"
+                f"{user_data[user_id]['service']} | {slot[0]} | {slot[1]}–{slot[2]}\n"
+                f"Статус: {status_label('pending')}"
+            ),
+            reply_markup=get_user_booking_markup(booking_id, "pending"),
+        )
         notify_admin_new_booking(
             booking_id,
             user_id,
@@ -1653,6 +2379,7 @@ def text_router(message):
 @bot.callback_query_handler(func=lambda call: True)
 def callback_router(call):
     bot.answer_callback_query(call.id)
+    remember_tg_user(call.from_user)
     user_id = call.from_user.id
     data = call.data
 
@@ -1663,13 +2390,49 @@ def callback_router(call):
         bot.answer_callback_query(call.id, "Это окно уже занято записью")
         return
 
-    if data == "back_my_bookings":
-        fake_message = call.message
-        fake_message.from_user = call.from_user
-        my_bookings(fake_message)
+    if data == "client_close":
+        try:
+            bot.delete_message(call.message.chat.id, call.message.message_id)
+        except Exception:
+            pass
+        return
+
+    if data == "profile_fill_start":
+        client_states[user_id] = {"flow": "profile_allergies"}
+        try:
+            bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=None)
+        except Exception:
+            pass
+        bot.send_message(
+            call.message.chat.id,
+            "1/3. Есть ли аллергии или противопоказания? Если нет — нажмите «Пропустить».",
+            reply_markup=get_profile_skip_markup("allergies"),
+        )
+        return
+
+    if data == "profile_fill_skip":
+        client_states.pop(user_id, None)
+        try:
+            bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=None)
+        except Exception:
+            pass
+        bot.send_message(call.message.chat.id, "Хорошо, пропускаем. Вы всегда можете рассказать мастеру лично.")
+        return
+
+    if data.startswith("profile_skip_"):
+        step = data.split("_", 2)[2]
+        state = client_states.get(user_id)
+        if not state:
+            return
+        try:
+            bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=None)
+        except Exception:
+            pass
+        _advance_profile_flow(user_id, call.message.chat.id, step, value=None, source_user=call.from_user)
         return
 
     if data.startswith("service_info_"):
+        flush_step_msgs(user_id, call.message.chat.id)
         service_key = data.split("_", 2)[2]
         service = SERVICE_CATALOG[service_key]
         bot.edit_message_text(
@@ -1686,13 +2449,23 @@ def callback_router(call):
         return
 
     if data.startswith("portfolio_service_"):
+        flush_step_msgs(user_id, call.message.chat.id)
         service_key = data.split("_", 2)[2]
         service = SERVICE_CATALOG[service_key]
-        bot.send_message(
-            call.message.chat.id,
-            f"Портфолио: {service['title']}. Выберите подвид.",
-            reply_markup=get_portfolio_subtypes_markup(service_key),
-        )
+        try:
+            bot.edit_message_text(
+                f"Портфолио: {service['title']}. Выберите подвид.",
+                call.message.chat.id,
+                call.message.message_id,
+                reply_markup=get_portfolio_subtypes_markup(service_key),
+            )
+        except Exception:
+            sent = bot.send_message(
+                call.message.chat.id,
+                f"Портфолио: {service['title']}. Выберите подвид.",
+                reply_markup=get_portfolio_subtypes_markup(service_key),
+            )
+            add_step_msg(user_id, sent.message_id)
         return
 
     if data.startswith("portfolio_subtype_"):
@@ -1707,23 +2480,32 @@ def callback_router(call):
             f"Длительность услуги: {minutes_label(service['duration'])}\n"
             f"Цена: {service['price']}"
         )
+        flush_step_msgs(user_id, call.message.chat.id)
         if images:
             media = []
+            handles = []
             for index, image in enumerate(images):
                 photo = open(image, "rb")
+                handles.append(photo)
                 media.append(
                     types.InputMediaPhoto(photo, caption=caption if index == 0 else "")
                 )
-            bot.send_media_group(call.message.chat.id, media)
-            for item in media:
-                item.media.close()
+            try:
+                sent = bot.send_media_group(call.message.chat.id, media)
+                for m in sent:
+                    add_step_msg(user_id, m.message_id)
+            finally:
+                for handle in handles:
+                    handle.close()
         else:
-            bot.send_message(call.message.chat.id, caption)
-        bot.send_message(
+            sent = bot.send_message(call.message.chat.id, caption)
+            add_step_msg(user_id, sent.message_id)
+        sent = bot.send_message(
             call.message.chat.id,
             "Можно посмотреть другой подвид или выбрать услугу.",
             reply_markup=get_portfolio_subtypes_markup(service_key),
         )
+        add_step_msg(user_id, sent.message_id)
         return
 
     if data.startswith("cancel_"):
@@ -1754,11 +2536,10 @@ def callback_router(call):
             )
             conn.commit()
         bot.edit_message_text("Отменено", call.message.chat.id, call.message.message_id)
-        if booking[0] != ADMIN_ID:
-            bot.send_message(
-                ADMIN_ID,
-                f"Запись #{booking_id} отменена клиентом. Было: {booking[1]} {booking[2]}–{booking[3]}",
-            )
+        notify_all_admins(
+            f"Запись #{booking_id} отменена клиентом. Было: {booking[1]} {booking[2]}–{booking[3]}",
+            exclude=[booking[0]],
+        )
         return
 
     if data.startswith("reschedule_start_"):
@@ -1919,8 +2700,7 @@ def callback_router(call):
             call.message.chat.id,
             call.message.message_id,
         )
-        bot.send_message(
-            ADMIN_ID,
+        notify_all_admins(
             f"Клиент подтвердил перенос записи #{request[1]} на {request[7]} {request[8]}–{request[9]}",
         )
         return
@@ -1954,10 +2734,11 @@ def callback_router(call):
             call.message.chat.id,
             call.message.message_id,
         )
-        bot.send_message(ADMIN_ID, f"Клиент отклонил перенос записи #{request[0]}")
+        notify_all_admins(f"Клиент отклонил перенос записи #{request[0]}")
         return
 
     if data.startswith("service_"):
+        flush_step_msgs(user_id, call.message.chat.id)
         service_key = data.split("_", 1)[1]
         service = SERVICE_CATALOG[service_key]
         user_data[user_id] = {
@@ -1971,7 +2752,9 @@ def callback_router(call):
             "Выберите дату",
             call.message.chat.id,
             call.message.message_id,
-            reply_markup=get_calendar(now.year, now.month),
+            reply_markup=get_calendar(
+                now.year, now.month, service_duration=user_data[user_id].get("service_duration")
+            ),
         )
         return
 
@@ -2017,7 +2800,23 @@ def callback_router(call):
         return
 
     if data == "back_services":
-        choose_service(call.message)
+        flush_step_msgs(user_id, call.message.chat.id)
+        markup = types.InlineKeyboardMarkup()
+        for key, service in SERVICE_CATALOG.items():
+            markup.add(
+                types.InlineKeyboardButton(
+                    service["title"], callback_data=f"service_info_{key}"
+                )
+            )
+        try:
+            bot.edit_message_text(
+                "Выберите услугу",
+                call.message.chat.id,
+                call.message.message_id,
+                reply_markup=markup,
+            )
+        except Exception:
+            bot.send_message(call.message.chat.id, "Выберите услугу", reply_markup=markup)
         return
 
     if data == "back_calendar":
@@ -2026,25 +2825,30 @@ def callback_router(call):
             "Выберите дату",
             call.message.chat.id,
             call.message.message_id,
-            reply_markup=get_calendar(current.year, current.month),
+            reply_markup=get_calendar(
+                current.year,
+                current.month,
+                service_duration=user_data.get(user_id, {}).get("service_duration"),
+            ),
         )
         return
 
     if data.startswith("prev_") or data.startswith("next_"):
-        direction, year, month = data.split("_")
-        current = datetime.date(int(year), int(month), 1)
-        if direction == "prev":
-            current = (current.replace(day=1) - datetime.timedelta(days=1)).replace(day=1)
-        else:
-            if current.month == 12:
-                current = current.replace(year=current.year + 1, month=1)
-            else:
-                current = current.replace(month=current.month + 1)
+        _direction, year, month = data.split("_")
+        year = int(year)
+        month = int(month)
+        if not is_month_in_window(year, month):
+            bot.answer_callback_query(call.id, "Этого месяца ещё нет в окне записи")
+            return
         bot.edit_message_text(
             "Выберите дату",
             call.message.chat.id,
             call.message.message_id,
-            reply_markup=get_calendar(current.year, current.month),
+            reply_markup=get_calendar(
+                year,
+                month,
+                service_duration=user_data.get(user_id, {}).get("service_duration"),
+            ),
         )
         return
 
@@ -2092,6 +2896,11 @@ def callback_router(call):
             call.message.chat.id,
             call.message.message_id,
         )
+        lock_admin_action(
+            f"booking:{booking_id}",
+            user_id,
+            f"Заявка #{booking_id} уже подтверждена другим админом",
+        )
         bot.send_message(
             booking[0],
             (
@@ -2099,7 +2908,9 @@ def callback_router(call):
                 f"{booking[1]} | {booking[2]} | {booking[3]}–{booking[4]}\n"
                 f"Контакты мастера: {MASTER_CONTACT}"
             ),
+            reply_markup=get_user_booking_markup(booking_id, "confirmed"),
         )
+        send_profile_questionnaire_prompt(booking[0])
         return
 
     if data.startswith("admin_decline_menu_"):
@@ -2153,6 +2964,11 @@ def callback_router(call):
             f"Заявка #{booking_id} отклонена",
             call.message.chat.id,
             call.message.message_id,
+        )
+        lock_admin_action(
+            f"booking:{booking_id}",
+            user_id,
+            f"Заявка #{booking_id} уже отклонена другим админом",
         )
         bot.send_message(
             booking[0],
@@ -2208,6 +3024,11 @@ def callback_router(call):
             call.message.chat.id,
             call.message.message_id,
         )
+        lock_admin_action(
+            f"reschedule:{request_id}",
+            user_id,
+            f"Перенос #{request_id} уже подтвержден другим админом",
+        )
         bot.send_message(
             request[2],
             (
@@ -2250,6 +3071,11 @@ def callback_router(call):
             call.message.chat.id,
             call.message.message_id,
         )
+        lock_admin_action(
+            f"reschedule:{request_id}",
+            user_id,
+            f"Перенос #{request_id} уже отклонен другим админом",
+        )
         bot.send_message(
             request[0],
             (
@@ -2260,7 +3086,71 @@ def callback_router(call):
         return
 
     if data == "admin_menu":
-        open_admin_menu(call.message.chat.id)
+        open_admin_menu(call.message.chat.id, user_id)
+        return
+
+    if data == "admin_admins":
+        if not is_owner(user_id):
+            bot.answer_callback_query(call.id, "Только владелец может управлять админами")
+            return
+        bot.send_message(
+            call.message.chat.id,
+            "Администраторы (без владельца):",
+            reply_markup=get_admins_management_markup(),
+        )
+        return
+
+    if data == "admin_add":
+        if not is_owner(user_id):
+            bot.answer_callback_query(call.id, "Только владелец может управлять админами")
+            return
+        admin_states[user_id] = {"flow": "admin_add_input"}
+        bot.send_message(
+            call.message.chat.id,
+            "Пришлите @username (если пользователь уже писал боту) или числовой Telegram ID нового админа.",
+        )
+        return
+
+    if data == "admin_clients":
+        bot.send_message(
+            call.message.chat.id,
+            "Записи о клиентах",
+            reply_markup=get_clients_list_markup(),
+        )
+        return
+
+    if data == "client_search":
+        admin_states[user_id] = {"flow": "client_search_input"}
+        bot.send_message(
+            call.message.chat.id,
+            "Введите часть имени или @username для поиска (пустая строка — отмена).",
+        )
+        return
+
+    if data.startswith("client_card_"):
+        target_user_id = int(data.split("_")[2])
+        render_client_card(call.message.chat.id, target_user_id)
+        return
+
+    if data.startswith("client_history_"):
+        target_user_id = int(data.split("_")[2])
+        render_client_history(call.message.chat.id, target_user_id)
+        return
+
+    if data.startswith("admin_remove_"):
+        if not is_owner(user_id):
+            bot.answer_callback_query(call.id, "Только владелец может управлять админами")
+            return
+        target_id = int(data.split("_")[2])
+        if target_id == OWNER_ID:
+            bot.answer_callback_query(call.id, "Владельца нельзя удалить")
+            return
+        remove_admin_record(target_id)
+        bot.send_message(
+            call.message.chat.id,
+            f"Админ {target_id} удалён",
+            reply_markup=get_admins_management_markup(),
+        )
         return
 
     if data == "admin_bookings_calendar":
@@ -2278,23 +3168,13 @@ def callback_router(call):
 
     if data.startswith("admin_bookings_prev_") or data.startswith("admin_bookings_next_"):
         parts = data.split("_")
-        direction = parts[2]
         year = int(parts[3])
         month = int(parts[4])
-        current = datetime.date(year, month, 1)
-        if direction == "prev":
-            current = (current - datetime.timedelta(days=1)).replace(day=1)
-        else:
-            current = (
-                current.replace(year=current.year + 1, month=1)
-                if current.month == 12
-                else current.replace(month=current.month + 1)
-            )
         bot.edit_message_text(
             "Календарь записей",
             call.message.chat.id,
             call.message.message_id,
-            reply_markup=get_admin_bookings_calendar(current.year, current.month),
+            reply_markup=get_admin_bookings_calendar(year, month),
         )
         return
 
@@ -2349,7 +3229,7 @@ def callback_router(call):
             row = cursor.fetchone()
         blocked = toggle_client_block(target_user_id, row[0] if row else "Клиент")
         text = "Клиент ограничен" if blocked else "Ограничение снято"
-        bot.send_message(call.message.chat.id, text, reply_markup=get_admin_menu())
+        bot.send_message(call.message.chat.id, text, reply_markup=get_admin_menu(user_id))
         return
 
     if data.startswith("master_reschedule_start_"):
@@ -2460,7 +3340,7 @@ def callback_router(call):
         lines = [f"Всего записей: {total}"]
         for service, count in grouped:
             lines.append(f"{service}: {count}")
-        bot.send_message(call.message.chat.id, "\n".join(lines), reply_markup=get_admin_menu())
+        bot.send_message(call.message.chat.id, "\n".join(lines), reply_markup=get_admin_menu(user_id))
         return
 
     if data == "admin_close_date":
@@ -2486,7 +3366,7 @@ def callback_router(call):
             )
             conn.commit()
         clear_admin_state(user_id)
-        bot.send_message(call.message.chat.id, f"Дата {date_value} закрыта", reply_markup=get_admin_menu())
+        bot.send_message(call.message.chat.id, f"Дата {date_value} закрыта", reply_markup=get_admin_menu(user_id))
         return
 
     if data == "schedule_template":
@@ -2530,30 +3410,71 @@ def callback_router(call):
         date_value = data.split("_", 1)[1]
         admin_states[user_id] = {"flow": "edit_day_input", "date": date_value}
         ensure_template_schedule_for_date(date_value)
-        bot.send_message(
-            call.message.chat.id,
-            format_day_view(date_value),
-            reply_markup=get_day_edit_markup(date_value),
-        )
+        _render_day_view(call.message.chat.id, user_id, date_value)
         return
 
     if data.startswith("template_duration_"):
         duration = int(data.split("_")[2])
         state = admin_states[user_id]
         state["session_minutes"] = duration
-        schedule = build_template_slots(state["start"], state["end"], duration)
+        schedule = build_template_slots(state["start"], state["end"], session_minutes=duration)
         if not schedule:
             bot.send_message(call.message.chat.id, "Не удалось собрать шаблон. Проверь время смены.")
             return
         set_setting("template_start", state["start"])
         set_setting("template_end", state["end"])
         set_setting("template_session_minutes", duration)
+        set_setting("template_blocks", "")
         clear_admin_state(user_id)
         bot.send_message(
             call.message.chat.id,
             format_schedule_preview(schedule, "Шаблон сохранен"),
-            reply_markup=get_schedule_menu(),
+            reply_markup=get_template_apply_markup(),
         )
+        return
+
+    if data == "template_save_blocks":
+        state = admin_states.get(user_id, {})
+        blocks = state.get("blocks") or []
+        if not blocks:
+            bot.answer_callback_query(call.id, "Добавь хотя бы один блок")
+            return
+        set_setting("template_start", state["shift_start"])
+        set_setting("template_end", state["shift_end"])
+        set_setting("template_session_minutes", "")
+        set_setting("template_blocks", json.dumps(blocks))
+        schedule = build_manual_timeline(state["shift_start"], state["shift_end"], blocks)
+        builder_msg_id = state.get("builder_msg_id")
+        if builder_msg_id:
+            try:
+                bot.delete_message(call.message.chat.id, builder_msg_id)
+            except Exception:
+                pass
+        clear_admin_state(user_id)
+        bot.send_message(
+            call.message.chat.id,
+            format_schedule_preview(schedule, "Шаблон сохранен"),
+            reply_markup=get_template_apply_markup(),
+        )
+        return
+
+    if data == "template_apply_week" or data == "template_apply_month":
+        template = get_template_config()
+        if not template:
+            bot.answer_callback_query(call.id, "Шаблон не настроен")
+            return
+        days = 7 if data == "template_apply_week" else 30
+        result = apply_template_to_range(template, days)
+        applied_count = len(result["applied"])
+        skipped = result["skipped"]
+        lines = [f"Применено к {applied_count} дн."]
+        if skipped:
+            lines.append("Пропущены:")
+            for date_value, reason in skipped[:30]:
+                lines.append(f"• {date_value} — {reason}")
+            if len(skipped) > 30:
+                lines.append(f"…и ещё {len(skipped) - 30}")
+        bot.send_message(call.message.chat.id, "\n".join(lines), reply_markup=get_schedule_menu())
         return
 
     if data.startswith("create_template_"):
@@ -2562,9 +3483,7 @@ def callback_router(call):
         if not template:
             bot.send_message(call.message.chat.id, "Сначала настрой шаблон")
             return
-        schedule = build_template_slots(
-            template["start"], template["end"], template["session_minutes"]
-        )
+        schedule = schedule_from_template(template)
         bot.send_message(
             call.message.chat.id,
             format_schedule_preview(schedule, f"Шаблон на {date_value}"),
@@ -2578,9 +3497,7 @@ def callback_router(call):
         if not template:
             bot.send_message(call.message.chat.id, "Сначала настрой шаблон")
             return
-        schedule = build_template_slots(
-            template["start"], template["end"], template["session_minutes"]
-        )
+        schedule = schedule_from_template(template)
         ok, text = save_schedule_to_day(date_value, schedule, "template")
         bot.send_message(call.message.chat.id, text, reply_markup=get_schedule_menu())
         return
@@ -2620,10 +3537,11 @@ def callback_router(call):
         if not blocks:
             render_manual_builder(call.message.chat.id, user_id, "Удалять пока нечего")
             return
-        bot.send_message(
+        render_manual_builder(
             call.message.chat.id,
+            user_id,
             "Выбери блок для удаления",
-            reply_markup=get_manual_remove_markup(blocks),
+            markup=get_manual_remove_markup(blocks),
         )
         return
 
@@ -2635,12 +3553,8 @@ def callback_router(call):
         render_manual_builder(call.message.chat.id, user_id)
         return
 
-    if data == "manual_preview":
-        render_manual_builder(call.message.chat.id, user_id, "Предпросмотр графика")
-        return
-
     if data == "manual_continue":
-        render_manual_builder(call.message.chat.id, user_id, "Продолжаем редактирование")
+        render_manual_builder(call.message.chat.id, user_id)
         return
 
     if data == "manual_reset":
@@ -2658,25 +3572,37 @@ def callback_router(call):
             render_manual_builder(call.message.chat.id, user_id, "Добавь хотя бы один блок")
             return
         if schedule["unused_minutes"] or schedule["overflow_minutes"]:
-            bot.send_message(
+            render_manual_builder(
                 call.message.chat.id,
-                format_schedule_preview(schedule, "Есть несостыковка со сменой"),
-                reply_markup=get_manual_force_markup(),
+                user_id,
+                "Есть несостыковка со сменой",
+                markup=get_manual_force_markup(),
             )
             return
         ok, text, _ = save_manual_schedule(user_id)
+        builder_msg_id = state.get("builder_msg_id")
+        if builder_msg_id:
+            try:
+                bot.delete_message(call.message.chat.id, builder_msg_id)
+            except Exception:
+                pass
         clear_admin_state(user_id)
         bot.send_message(call.message.chat.id, text, reply_markup=get_schedule_menu())
         return
 
     if data == "manual_force":
+        state = admin_states.get(user_id, {})
         ok, text, schedule = save_manual_schedule(user_id)
+        builder_msg_id = state.get("builder_msg_id")
+        if builder_msg_id:
+            try:
+                bot.delete_message(call.message.chat.id, builder_msg_id)
+            except Exception:
+                pass
         if ok:
             text = f"{text}\n{format_schedule_preview(schedule, 'Подтверждено как есть')}"
-            clear_admin_state(user_id)
-            bot.send_message(call.message.chat.id, text, reply_markup=get_schedule_menu())
-        else:
-            bot.send_message(call.message.chat.id, text, reply_markup=get_schedule_menu())
+        clear_admin_state(user_id)
+        bot.send_message(call.message.chat.id, text, reply_markup=get_schedule_menu())
         return
 
     if data == "edit_add_slot":
@@ -2685,7 +3611,9 @@ def callback_router(call):
             bot.send_message(call.message.chat.id, "Сначала выбери дату")
             return
         state["flow"] = "edit_add_slot"
-        bot.send_message(call.message.chat.id, "Введи новое окно как HH:MM-HH:MM")
+        _delete_msg_safe(call.message.chat.id, state.pop("day_prompt_msg_id", None))
+        sent = bot.send_message(call.message.chat.id, "Введи новое окно как HH:MM-HH:MM")
+        state["day_prompt_msg_id"] = sent.message_id
         return
 
     if data == "edit_add_break":
@@ -2694,7 +3622,9 @@ def callback_router(call):
             bot.send_message(call.message.chat.id, "Сначала выбери дату")
             return
         state["flow"] = "edit_add_break"
-        bot.send_message(call.message.chat.id, "Введи служебное окно как HH:MM-HH:MM")
+        _delete_msg_safe(call.message.chat.id, state.pop("day_prompt_msg_id", None))
+        sent = bot.send_message(call.message.chat.id, "Введи служебное окно как HH:MM-HH:MM")
+        state["day_prompt_msg_id"] = sent.message_id
         return
 
     if data.startswith("edit_toggle_"):
@@ -2713,11 +3643,7 @@ def callback_router(call):
                 (0 if row[1] else 1, slot_id),
             )
             conn.commit()
-        bot.send_message(
-            call.message.chat.id,
-            format_day_view(row[0]),
-            reply_markup=get_day_edit_markup(row[0]),
-        )
+        _render_day_view(call.message.chat.id, user_id, row[0])
         return
 
     if data.startswith("edit_delete_"):
@@ -2733,16 +3659,21 @@ def callback_router(call):
                 return
             cursor.execute("DELETE FROM day_slots WHERE id=?", (slot_id,))
             conn.commit()
-        bot.send_message(
-            call.message.chat.id,
-            format_day_view(row[0]),
-            reply_markup=get_day_edit_markup(row[0]),
-        )
+        _render_day_view(call.message.chat.id, user_id, row[0])
         return
 
 
 def reminder_loop():
+    last_cleanup_day = None
     while True:
+        today = datetime.date.today()
+        if last_cleanup_day != today:
+            try:
+                cleanup_old_day_slots()
+            except Exception:
+                pass
+            last_cleanup_day = today
+
         with db_lock:
             cursor.execute(
                 """
@@ -2785,8 +3716,7 @@ def reminder_loop():
                 )
                 delta = booking_time - now
                 if 0 < delta.total_seconds() <= 900:
-                    bot.send_message(
-                        ADMIN_ID,
+                    notify_all_admins(
                         (
                             "Через 15 минут клиент.\n"
                             f"{client_name or user_id} | {service}\n"
