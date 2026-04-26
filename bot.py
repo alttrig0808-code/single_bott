@@ -3664,15 +3664,17 @@ def callback_router(call):
 
 
 def reminder_loop():
-    last_cleanup_day = None
+    last_cleanup_month = None
     while True:
         today = datetime.date.today()
-        if last_cleanup_day != today:
-            try:
-                cleanup_old_day_slots()
-            except Exception:
-                pass
-            last_cleanup_day = today
+        current_month = (today.year, today.month)
+        if last_cleanup_month != current_month:
+            if last_cleanup_month is not None:
+                try:
+                    cleanup_old_day_slots(today.isoformat())
+                except Exception:
+                    pass
+            last_cleanup_month = current_month
 
         with db_lock:
             cursor.execute(
