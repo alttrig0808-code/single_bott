@@ -794,7 +794,14 @@ def get_clients_list_markup(query=None):
         markup.add(types.InlineKeyboardButton("Ничего не найдено", callback_data="noop"))
     else:
         for client_user_id, username, full_name, total in rows:
-            label = f"@{username}" if username else (full_name or f"ID {client_user_id}")
+            parts = []
+            if full_name:
+                parts.append(full_name)
+            if username:
+                parts.append(f"@{username}")
+            if not parts:
+                parts.append(f"ID {client_user_id}")
+            label = " · ".join(parts)
             markup.add(
                 types.InlineKeyboardButton(
                     f"{label} · {total}",
@@ -2313,9 +2320,16 @@ def text_router(message):
         if flow == "client_search_input":
             query = (message.text or "").strip()
             clear_admin_state(user_id)
+            if not query:
+                bot.send_message(
+                    message.chat.id,
+                    "Поиск отменён.",
+                    reply_markup=get_clients_list_markup(),
+                )
+                return
             bot.send_message(
                 message.chat.id,
-                f"Результаты поиска: {query}",
+                f"Результаты поиска по запросу «{query}»:",
                 reply_markup=get_clients_list_markup(query=query),
             )
             return
