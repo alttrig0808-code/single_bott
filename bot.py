@@ -339,6 +339,12 @@ def get_setting(key, default=None):
 def ensure_default_settings():
     if get_setting("master_reminders_enabled") is None:
         set_setting("master_reminders_enabled", "1")
+    # One-time cleanup: drop legacy template_session_minutes so stale rows
+    # from the old duration-based template flow don't masquerade as a saved
+    # template after upgrade. Block-based templates write blocks only.
+    with db_lock:
+        cursor.execute("DELETE FROM settings WHERE key=?", ("template_session_minutes",))
+        conn.commit()
 
 
 def safe_edit_message_text(text, chat_id, message_id, **kwargs):
@@ -977,24 +983,21 @@ def get_schedule_menu():
 def get_template_config():
     start = get_setting("template_start")
     end = get_setting("template_end")
-    session_minutes = get_setting("template_session_minutes")
     blocks_raw = get_setting("template_blocks")
     blocks = None
     if blocks_raw:
         try:
             parsed = json.loads(blocks_raw)
-            if isinstance(parsed, list):
+            if isinstance(parsed, list) and parsed:
                 blocks = parsed
         except (TypeError, ValueError):
             blocks = None
-    if not (start and end):
-        return None
-    if blocks is None and not session_minutes:
+    if not (start and end and blocks):
         return None
     return {
         "start": start,
         "end": end,
-        "session_minutes": int(session_minutes) if session_minutes else None,
+        "session_minutes": None,
         "blocks": blocks,
     }
 
@@ -1888,19 +1891,6 @@ def show_template(chat_id):
 def clear_admin_state(user_id):
     if user_id in admin_states:
         del admin_states[user_id]
-
-
-def get_template_duration_markup():
-    markup = types.InlineKeyboardMarkup()
-    for duration in WORK_DURATIONS:
-        markup.add(
-            types.InlineKeyboardButton(
-                f"Сеанс {minutes_label(duration)}",
-                callback_data=f"template_duration_{duration}",
-            )
-        )
-    markup.add(types.InlineKeyboardButton("Назад", callback_data="admin_schedule"))
-    return markup
 
 
 def get_template_builder_markup():
@@ -3592,26 +3582,6 @@ def callback_router(call):
         _render_day_view(call.message.chat.id, user_id, date_value)
         return
 
-    if data.startswith("template_duration_"):
-        duration = int(data.split("_")[2])
-        state = admin_states[user_id]
-        state["session_minutes"] = duration
-        schedule = build_template_slots(state["start"], state["end"], session_minutes=duration)
-        if not schedule:
-            bot.send_message(call.message.chat.id, "Не удалось собрать шаблон. Проверь время смены.")
-            return
-        set_setting("template_start", state["start"])
-        set_setting("template_end", state["end"])
-        set_setting("template_session_minutes", duration)
-        set_setting("template_blocks", "")
-        clear_admin_state(user_id)
-        bot.send_message(
-            call.message.chat.id,
-            format_schedule_preview(schedule, "Шаблон сохранен"),
-            reply_markup=get_template_apply_markup(),
-        )
-        return
-
     if data == "template_save_blocks":
         state = admin_states.get(user_id, {})
         blocks = state.get("blocks") or []
@@ -3623,7 +3593,6 @@ def callback_router(call):
         blocks_json = json.dumps(blocks)
         set_setting("template_start", shift_start)
         set_setting("template_end", shift_end)
-        set_setting("template_session_minutes", "")
         set_setting("template_blocks", blocks_json)
         verify = get_template_config()
         if not verify or verify.get("blocks") != blocks:
