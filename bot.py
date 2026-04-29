@@ -2078,7 +2078,11 @@ def render_manual_builder(chat_id, user_id, extra_text=None, markup=None):
     text = format_schedule_preview(schedule, f"Конструктор дня {state['date']}")
     if extra_text:
         text = f"{extra_text}\n\n{text}"
-    markup = markup or get_manual_builder_markup()
+    if markup is None:
+        if state.get("flow") == "template_builder":
+            markup = get_template_builder_markup()
+        else:
+            markup = get_manual_builder_markup()
     builder_msg_id = state.get("builder_msg_id")
     if builder_msg_id:
         try:
