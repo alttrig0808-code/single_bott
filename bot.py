@@ -738,9 +738,9 @@ def normalize_date_text(text):
         return None
 
 
-def next_days_markup(prefix, days=7, include_back=False, back_cb="admin_menu",
+def next_days_markup(prefix, days=90, include_back=False, back_cb="admin_menu",
                       mark_booked=False):
-    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup = types.InlineKeyboardMarkup(row_width=4)
     today = datetime.date.today()
     buttons = []
     for offset in range(days):
@@ -750,7 +750,7 @@ def next_days_markup(prefix, days=7, include_back=False, back_cb="admin_menu",
         if mark_booked and has_bookings_on_date(date_value):
             buttons.append(
                 types.InlineKeyboardButton(
-                    f"{label} ❌",
+                    f"{label}❌",
                     callback_data="noop_busy_date",
                 )
             )
@@ -3559,7 +3559,6 @@ def callback_router(call):
             "Введи дату для графика в формате YYYY-MM-DD",
             reply_markup=next_days_markup(
                 "createquick",
-                days=14,
                 include_back=True,
                 back_cb="admin_schedule",
                 mark_booked=True,
