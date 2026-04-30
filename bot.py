@@ -1,3 +1,4 @@
+import collections
 import datetime
 import json
 import os
@@ -67,6 +68,57 @@ app = Flask(__name__)
 db_lock = threading.Lock()
 user_data = {}
 admin_states = {}
+
+# Track recent bot-sent message ids per chat for the "Очистить чат" feature.
+_chat_messages_lock = threading.Lock()
+_chat_messages = collections.defaultdict(lambda: collections.deque(maxlen=200))
+
+
+def _record_message(chat_id, message_id):
+    if chat_id is None or message_id is None:
+        return
+    with _chat_messages_lock:
+        _chat_messages[chat_id].append(message_id)
+
+
+_orig_send_message = bot.send_message
+_orig_send_photo = bot.send_photo
+
+
+def _tracked_send_message(chat_id, *args, **kwargs):
+    msg = _orig_send_message(chat_id, *args, **kwargs)
+    try:
+        _record_message(msg.chat.id, msg.message_id)
+    except Exception:
+        pass
+    return msg
+
+
+def _tracked_send_photo(chat_id, *args, **kwargs):
+    msg = _orig_send_photo(chat_id, *args, **kwargs)
+    try:
+        _record_message(msg.chat.id, msg.message_id)
+    except Exception:
+        pass
+    return msg
+
+
+bot.send_message = _tracked_send_message
+bot.send_photo = _tracked_send_photo
+
+
+def clear_chat(chat_id):
+    """Delete bot-sent messages we recorded for chat_id (best-effort)."""
+    with _chat_messages_lock:
+        ids = list(_chat_messages[chat_id])
+        _chat_messages[chat_id].clear()
+    for msg_id in ids:
+        try:
+            bot.delete_message(chat_id, msg_id)
+        except Exception:
+            pass
+
+
 client_states = {}
 nav_stacks = {}
 
@@ -660,13 +712,17 @@ def lock_admin_action(action_key, acted_by_user_id, resolution_text):
 
 def parse_time_to_minutes(value):
     try:
-        hour, minute = value.strip().split(":")
+        text = value.strip()
+        if ":" in text:
+            hour, minute = text.split(":")
+        else:
+            hour, minute = text, "0"
         hour = int(hour)
         minute = int(minute)
         if not (0 <= hour <= 23 and 0 <= minute <= 59):
             return None
         return hour * 60 + minute
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, AttributeError):
         return None
 
 
@@ -782,7 +838,7 @@ def get_main_menu(user_id):
 def get_client_menu():
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
     markup.row("Выбрать услугу", "Мои записи")
-    markup.add("Назад")
+    markup.row("Очистить чат", "Назад")
     return markup
 
 
@@ -792,7 +848,7 @@ def list_client_bookings(user_id, limit=20):
             """
             SELECT id, date, time, end_time, service, status
             FROM bookings
-            WHERE user_id=?
+            WHERE user_id=? AND status != 'cancelled'
             ORDER BY date DESC, time DESC
             LIMIT ?
             """,
@@ -802,9 +858,9 @@ def list_client_bookings(user_id, limit=20):
 
 
 def format_client_booking_line(row):
-    booking_id, date_value, time_value, end_value, service_key, status = row
+    _booking_id, date_value, time_value, end_value, service_key, status = row
     end_part = f"–{end_value}" if end_value else ""
-    return f"#{booking_id} {date_value} {time_value}{end_part} · {service_key} · {status_label(status)}"
+    return f"{date_value} {time_value}{end_part} · {service_key} · {status_label(status)}"
 
 
 def get_admin_menu(user_id=None):
@@ -815,6 +871,7 @@ def get_admin_menu(user_id=None):
     markup.add(types.InlineKeyboardButton("Настройки", callback_data="admin_settings"))
     markup.add(types.InlineKeyboardButton("Статистика", callback_data="admin_stats"))
     markup.add(types.InlineKeyboardButton("Закрыть дату", callback_data="admin_close_date"))
+    markup.add(types.InlineKeyboardButton("Очистить чат", callback_data="admin_clear_chat"))
     if user_id is None or is_owner(user_id):
         markup.add(types.InlineKeyboardButton("Админы", callback_data="admin_admins"))
     return markup
@@ -2154,6 +2211,24 @@ def back_to_main_menu(message):
     )
 
 
+@bot.message_handler(func=lambda m: m.text == "Очистить чат")
+def clear_chat_client(message):
+    user_id = message.from_user.id
+    try:
+        bot.delete_message(message.chat.id, message.message_id)
+    except Exception:
+        pass
+    clear_chat(message.chat.id)
+    if is_admin(user_id):
+        open_admin_menu(message.chat.id, user_id)
+    else:
+        bot.send_message(
+            message.chat.id,
+            "Меню клиента",
+            reply_markup=get_client_menu(),
+        )
+
+
 @bot.message_handler(func=lambda m: m.text == "Мои записи")
 def my_bookings(message):
     user_id = message.from_user.id
@@ -2441,6 +2516,14 @@ def text_router(message):
             return
 
     if user_id in user_data and user_data[user_id].get("awaiting_contact"):
+        if message.content_type == "text" and (message.text or "").strip() == "Отмена":
+            user_data.pop(user_id, None)
+            bot.send_message(
+                message.chat.id,
+                "Запись отменена.",
+                reply_markup=get_client_menu(),
+            )
+            return
         contact = get_contact_value(message)
         slot_id = user_data[user_id]["slot_id"]
         _, is_blocked = get_client_note(user_id)
@@ -2951,6 +3034,14 @@ def callback_router(call):
             "Отправьте телефон или введите контакт для связи",
             call.message.chat.id,
             call.message.message_id,
+        )
+        contact_kb = types.ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
+        contact_kb.add(types.KeyboardButton("Отправить мой номер", request_contact=True))
+        contact_kb.add("Отмена")
+        bot.send_message(
+            call.message.chat.id,
+            "Можно нажать кнопку ниже, чтобы отправить номер из Telegram, или ввести контакт текстом.",
+            reply_markup=contact_kb,
         )
         return
 
@@ -3520,6 +3611,15 @@ def callback_router(call):
         )
         return
 
+    if data == "admin_clear_chat":
+        try:
+            bot.delete_message(call.message.chat.id, call.message.message_id)
+        except Exception:
+            pass
+        clear_chat(call.message.chat.id)
+        open_admin_menu(call.message.chat.id, user_id)
+        return
+
     if data.startswith("closequick_"):
         date_value = data.split("_", 1)[1]
         ensure_template_schedule_for_date(date_value)
@@ -3538,8 +3638,25 @@ def callback_router(call):
         return
 
     if data == "schedule_template":
-        admin_states[user_id] = {"flow": "template_start"}
-        bot.send_message(call.message.chat.id, "Введи начало смены в формате HH:MM")
+        markup = types.InlineKeyboardMarkup()
+        markup.add(types.InlineKeyboardButton("Отмена", callback_data="template_cancel"))
+        sent = bot.send_message(
+            call.message.chat.id,
+            "Введи начало смены в формате HH:MM",
+            reply_markup=markup,
+        )
+        admin_states[user_id] = {"flow": "template_start", "prompt_msg_id": sent.message_id}
+        return
+
+    if data == "template_cancel":
+        state = admin_states.get(user_id, {})
+        prompt_msg_id = state.get("prompt_msg_id")
+        clear_admin_state(user_id)
+        if prompt_msg_id:
+            safe_delete_message(call.message.chat.id, prompt_msg_id)
+        else:
+            safe_delete_message(call.message.chat.id, call.message.message_id)
+        open_schedule_menu(call.message.chat.id)
         return
 
     if data == "schedule_show_template":
