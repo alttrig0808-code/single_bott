@@ -831,14 +831,14 @@ def next_days_markup(prefix, days=90, include_back=False, back_cb="admin_menu",
 
 def get_main_menu(user_id):
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    markup.row("Клиент", "Админ")
+    markup.row("👤 Клиент", "🛠 Админ")
     return markup
 
 
 def get_client_menu():
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    markup.row("Выбрать услугу", "Мои записи")
-    markup.row("Очистить чат", "Назад")
+    markup.row("💅 Выбрать услугу", "📅 Мои записи")
+    markup.row("🧹 Очистить чат", "⬅️ Назад")
     return markup
 
 
@@ -864,16 +864,22 @@ def format_client_booking_line(row):
 
 
 def get_admin_menu(user_id=None):
-    markup = types.InlineKeyboardMarkup()
-    markup.add(types.InlineKeyboardButton("График", callback_data="admin_schedule"))
-    markup.add(types.InlineKeyboardButton("Календарь записей", callback_data="admin_bookings_calendar"))
-    markup.add(types.InlineKeyboardButton("Записи о клиентах", callback_data="admin_clients"))
-    markup.add(types.InlineKeyboardButton("Настройки", callback_data="admin_settings"))
-    markup.add(types.InlineKeyboardButton("Статистика", callback_data="admin_stats"))
-    markup.add(types.InlineKeyboardButton("Закрыть дату", callback_data="admin_close_date"))
-    markup.add(types.InlineKeyboardButton("Очистить чат", callback_data="admin_clear_chat"))
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.row(
+        types.InlineKeyboardButton("📅 График", callback_data="admin_schedule"),
+        types.InlineKeyboardButton("📒 Календарь", callback_data="admin_bookings_calendar"),
+    )
+    markup.row(
+        types.InlineKeyboardButton("👥 Клиенты", callback_data="admin_clients"),
+        types.InlineKeyboardButton("📊 Статистика", callback_data="admin_stats"),
+    )
+    markup.row(
+        types.InlineKeyboardButton("⚙️ Настройки", callback_data="admin_settings"),
+        types.InlineKeyboardButton("🚫 Закрыть дату", callback_data="admin_close_date"),
+    )
+    markup.add(types.InlineKeyboardButton("🧹 Очистить чат", callback_data="admin_clear_chat"))
     if user_id is None or is_owner(user_id):
-        markup.add(types.InlineKeyboardButton("Админы", callback_data="admin_admins"))
+        markup.add(types.InlineKeyboardButton("🛡 Админы", callback_data="admin_admins"))
     return markup
 
 
@@ -934,14 +940,13 @@ def get_client_card_markup(target_user_id):
         types.InlineKeyboardButton("Заметка", callback_data=f"client_note_{target_user_id}"),
         types.InlineKeyboardButton("Все записи", callback_data=f"client_history_{target_user_id}"),
     )
-    markup.add(types.InlineKeyboardButton("Заблокировать / разблокировать", callback_data=f"client_block_{target_user_id}"))
     markup.add(types.InlineKeyboardButton("Назад к списку", callback_data="admin_clients"))
     return markup
 
 
 def render_client_card(chat_id, target_user_id):
     profile = get_client_profile(target_user_id)
-    note, is_blocked = get_client_note(target_user_id)
+    note, _ = get_client_note(target_user_id)
     with db_lock:
         cursor.execute(
             """
@@ -968,7 +973,6 @@ def render_client_card(chat_id, target_user_id):
         format_client_profile(profile),
         "",
         f"Заметка: {note or '—'}",
-        f"Ограничен: {'да' if is_blocked else 'нет'}",
     ]
     bot.send_message(chat_id, "\n".join(parts), reply_markup=get_client_card_markup(target_user_id))
 
@@ -1020,20 +1024,16 @@ def get_admin_settings_markup():
 
 
 def get_schedule_menu():
-    markup = types.InlineKeyboardMarkup()
-    markup.add(
-        types.InlineKeyboardButton("Настроить шаблон", callback_data="schedule_template")
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.row(
+        types.InlineKeyboardButton("🧩 Настроить шаблон", callback_data="schedule_template"),
+        types.InlineKeyboardButton("👁 Показать шаблон", callback_data="schedule_show_template"),
     )
-    markup.add(
-        types.InlineKeyboardButton("Создать день", callback_data="schedule_create_day")
+    markup.row(
+        types.InlineKeyboardButton("➕ Создать день", callback_data="schedule_create_day"),
+        types.InlineKeyboardButton("✏️ Редактировать", callback_data="schedule_edit_day"),
     )
-    markup.add(
-        types.InlineKeyboardButton("Редактировать день", callback_data="schedule_edit_day")
-    )
-    markup.add(
-        types.InlineKeyboardButton("Показать шаблон", callback_data="schedule_show_template")
-    )
-    markup.add(types.InlineKeyboardButton("Назад", callback_data="admin_menu"))
+    markup.add(types.InlineKeyboardButton("⬅️ Назад", callback_data="admin_menu"))
     return markup
 
 
@@ -1169,6 +1169,84 @@ def format_schedule_preview(schedule, title):
     if not schedule["unused_minutes"] and not schedule["overflow_minutes"]:
         lines.append("График полностью совпадает со сменой")
     return "\n".join(lines)
+
+
+def find_overlapping_slots(date_value, start_time, end_time):
+    """Return (has_booking_conflict, [(slot_id, start, end, is_break, is_closed)...]).
+
+    `has_booking_conflict` is True if the proposed window touches any booked
+    slot or pending/confirmed booking on the day. The list contains all
+    non-booked existing slots that would be replaced.
+    """
+    start_min = parse_time_to_minutes(start_time)
+    end_min = parse_time_to_minutes(end_time)
+    if start_min is None or end_min is None:
+        return True, []
+    has_booking = False
+    overlaps = []
+    with db_lock:
+        cursor.execute(
+            "SELECT id, start_time, end_time, is_break, is_booked, is_closed FROM day_slots WHERE date=?",
+            (date_value,),
+        )
+        for sid, s_start, s_end, s_break, s_booked, s_closed in cursor.fetchall():
+            sm = parse_time_to_minutes(s_start)
+            em = parse_time_to_minutes(s_end) if s_end else None
+            if sm is None or em is None:
+                continue
+            if start_min < em and end_min > sm:
+                if s_booked:
+                    has_booking = True
+                else:
+                    overlaps.append((sid, s_start, s_end, s_break, s_closed))
+        cursor.execute(
+            "SELECT time, end_time FROM bookings WHERE date=? AND status IN ('pending','confirmed')",
+            (date_value,),
+        )
+        for b_time, b_end in cursor.fetchall():
+            bm = parse_time_to_minutes(b_time)
+            em = parse_time_to_minutes(b_end) if b_end else None
+            if bm is None or em is None:
+                continue
+            if start_min < em and end_min > bm:
+                has_booking = True
+    return has_booking, overlaps
+
+
+def describe_slot(start, end, is_break, is_closed):
+    if is_break:
+        kind = "перерыв"
+    elif is_closed:
+        kind = "закрытое окно"
+    else:
+        kind = "окно"
+    return f"{kind} {start}–{end}"
+
+
+def insert_slot(date_value, start_time, end_time, kind):
+    """Insert a single slot of kind 'window' or 'break' into day_slots."""
+    if kind == "break":
+        is_break, is_closed, source = 1, 1, "service"
+    else:
+        is_break, is_closed, source = 0, 0, "manual"
+    with db_lock:
+        cursor.execute(
+            """
+            INSERT INTO day_slots(date, start_time, end_time, is_break, is_booked, is_closed, source_mode)
+            VALUES (?, ?, ?, ?, 0, ?, ?)
+            """,
+            (date_value, start_time, end_time, is_break, is_closed, source),
+        )
+        conn.commit()
+
+
+def delete_slots_by_ids(ids):
+    if not ids:
+        return
+    placeholders = ",".join("?" for _ in ids)
+    with db_lock:
+        cursor.execute(f"DELETE FROM day_slots WHERE id IN ({placeholders})", tuple(ids))
+        conn.commit()
 
 
 def slot_conflicts(date_value, start_time, end_time):
@@ -1520,7 +1598,7 @@ def format_day_view(date_value):
         return "\n".join(lines)
 
     for index, row in enumerate(rows, start=1):
-        slot_id, start, end, is_break, is_booked, is_closed, source_mode = row
+        _slot_id, start, end, is_break, is_booked, is_closed, _source_mode = row
         if is_break:
             state = "перерыв"
         elif is_booked:
@@ -1529,7 +1607,7 @@ def format_day_view(date_value):
             state = "закрыто"
         else:
             state = "свободно"
-        lines.append(f"{index}. {start}–{end} | {state} | {source_mode}")
+        lines.append(f"{index}. {start}–{end} | {state}")
     return "\n".join(lines)
 
 
@@ -1857,31 +1935,6 @@ def set_client_note(user_id, client_name, note):
         conn.commit()
 
 
-def toggle_client_block(user_id, client_name):
-    note, is_blocked = get_client_note(user_id)
-    new_value = 0 if is_blocked else 1
-    with db_lock:
-        cursor.execute(
-            """
-            INSERT INTO client_notes(user_id, client_name, note, is_blocked, updated_at)
-            VALUES(?, ?, ?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                client_name=excluded.client_name,
-                is_blocked=excluded.is_blocked,
-                updated_at=excluded.updated_at
-            """,
-            (
-                user_id,
-                client_name,
-                note,
-                new_value,
-                datetime.datetime.now().isoformat(timespec="seconds"),
-            ),
-        )
-        conn.commit()
-    return new_value
-
-
 def status_label(status):
     labels = {
         "pending": "на рассмотрении",
@@ -2143,13 +2196,14 @@ def render_manual_builder(chat_id, user_id, extra_text=None, markup=None):
     builder_msg_id = state.get("builder_msg_id")
     if builder_msg_id:
         try:
-            safe_edit_message_text(text, chat_id, builder_msg_id, reply_markup=markup)
+            bot.edit_message_text(text, chat_id, builder_msg_id, reply_markup=markup)
             return
         except Exception:
             try:
                 bot.delete_message(chat_id, builder_msg_id)
             except Exception:
                 pass
+            state["builder_msg_id"] = None
     sent = bot.send_message(chat_id, text, reply_markup=markup)
     state["builder_msg_id"] = sent.message_id
 
@@ -2179,7 +2233,16 @@ def start(message):
     )
 
 
-@bot.message_handler(func=lambda m: m.text == "Клиент")
+def _menu_text_matches(value, target):
+    if not value:
+        return False
+    parts = value.strip().split(" ", 1)
+    if len(parts) == 2 and parts[1].strip() == target:
+        return True
+    return value.strip() == target
+
+
+@bot.message_handler(func=lambda m: _menu_text_matches(m.text, "Клиент"))
 def client_mode_entry(message):
     remember_tg_user(message.from_user)
     bot.send_message(
@@ -2189,7 +2252,7 @@ def client_mode_entry(message):
     )
 
 
-@bot.message_handler(func=lambda m: m.text == "Админ")
+@bot.message_handler(func=lambda m: _menu_text_matches(m.text, "Админ"))
 def admin_mode_entry(message):
     remember_tg_user(message.from_user)
     if not is_admin(message.chat.id):
@@ -2202,7 +2265,7 @@ def admin_mode_entry(message):
     open_admin_menu(message.chat.id, message.from_user.id)
 
 
-@bot.message_handler(func=lambda m: m.text == "Назад")
+@bot.message_handler(func=lambda m: _menu_text_matches(m.text, "Назад"))
 def back_to_main_menu(message):
     bot.send_message(
         message.chat.id,
@@ -2211,7 +2274,7 @@ def back_to_main_menu(message):
     )
 
 
-@bot.message_handler(func=lambda m: m.text == "Очистить чат")
+@bot.message_handler(func=lambda m: _menu_text_matches(m.text, "Очистить чат"))
 def clear_chat_client(message):
     user_id = message.from_user.id
     try:
@@ -2229,7 +2292,7 @@ def clear_chat_client(message):
         )
 
 
-@bot.message_handler(func=lambda m: m.text == "Мои записи")
+@bot.message_handler(func=lambda m: _menu_text_matches(m.text, "Мои записи"))
 def my_bookings(message):
     user_id = message.from_user.id
     rows = list_client_bookings(user_id)
@@ -2245,7 +2308,7 @@ def my_bookings(message):
         bot.send_message(message.chat.id, line, reply_markup=markup)
 
 
-@bot.message_handler(func=lambda m: m.text == "Выбрать услугу")
+@bot.message_handler(func=lambda m: _menu_text_matches(m.text, "Выбрать услугу"))
 def choose_service(message):
     markup = types.InlineKeyboardMarkup()
     for key, service in SERVICE_CATALOG.items():
@@ -2365,64 +2428,68 @@ def text_router(message):
             _render_day_view(message.chat.id, user_id, date_value, message)
             return
 
-        if flow == "edit_add_slot":
+        if flow in ("edit_add_slot", "edit_add_break"):
+            kind = "break" if flow == "edit_add_break" else "window"
             parts = [part.strip() for part in message.text.split("-")]
             if len(parts) != 2:
-                bot.send_message(message.chat.id, "Введи окно как HH:MM-HH:MM")
-                return
-            start_time = minutes_to_time(parse_time_to_minutes(parts[0])) if parse_time_to_minutes(parts[0]) is not None else None
-            end_time = minutes_to_time(parse_time_to_minutes(parts[1])) if parse_time_to_minutes(parts[1]) is not None else None
-            if not start_time or not end_time or parse_time_to_minutes(end_time) <= parse_time_to_minutes(start_time):
-                bot.send_message(message.chat.id, "Некорректное окно. Пример: 18:00-19:30")
-                return
-
-            date_value = state["date"]
-            conflict = slot_conflicts(date_value, start_time, end_time)
-            if conflict:
-                bot.send_message(message.chat.id, f"Не получилось добавить окно: {conflict}.")
-                return
-            with db_lock:
-                cursor.execute(
-                    """
-                    INSERT INTO day_slots(date, start_time, end_time, is_break, is_booked, is_closed, source_mode)
-                    VALUES (?, ?, ?, 0, 0, 0, 'manual')
-                    """,
-                    (date_value, start_time, end_time),
-                )
-                conn.commit()
-
-            state["flow"] = "edit_day_input"
-            _render_day_view(message.chat.id, user_id, date_value, message)
-            return
-
-        if flow == "edit_add_break":
-            parts = [part.strip() for part in message.text.split("-")]
-            if len(parts) != 2:
-                bot.send_message(message.chat.id, "Введи служебное окно как HH:MM-HH:MM")
+                example = "13:00-14:00" if kind == "break" else "18:00-19:30"
+                bot.send_message(message.chat.id, f"Введи окно как HH:MM-HH:MM, например {example}")
                 return
             start_minutes = parse_time_to_minutes(parts[0])
             end_minutes = parse_time_to_minutes(parts[1])
             start_time = minutes_to_time(start_minutes) if start_minutes is not None else None
             end_time = minutes_to_time(end_minutes) if end_minutes is not None else None
             if not start_time or not end_time or end_minutes <= start_minutes:
-                bot.send_message(message.chat.id, "Некорректное окно. Пример: 13:00-14:00")
+                bot.send_message(message.chat.id, "Некорректное окно. Пример: 18:00-19:30")
                 return
 
             date_value = state["date"]
-            conflict = slot_conflicts(date_value, start_time, end_time)
-            if conflict:
-                bot.send_message(message.chat.id, f"Не получилось добавить перерыв: {conflict}.")
-                return
-            with db_lock:
-                cursor.execute(
-                    """
-                    INSERT INTO day_slots(date, start_time, end_time, is_break, is_booked, is_closed, source_mode)
-                    VALUES (?, ?, ?, 1, 0, 1, 'service')
-                    """,
-                    (date_value, start_time, end_time),
+            has_booking, overlaps = find_overlapping_slots(date_value, start_time, end_time)
+            label = "перерыв" if kind == "break" else "окно"
+            if has_booking:
+                bot.send_message(
+                    message.chat.id,
+                    f"Не получилось добавить {label}: пересекается с записью клиента. Сначала отмени запись.",
                 )
-                conn.commit()
+                return
+            open_overlaps = [s for s in overlaps if not s[4]]
+            closed_overlaps = [s for s in overlaps if s[4]]
+            if open_overlaps:
+                names = ", ".join(describe_slot(s[1], s[2], s[3], s[4]) for s in open_overlaps)
+                bot.send_message(
+                    message.chat.id,
+                    (
+                        f"Не получилось добавить {label}: пересекается с {names}. "
+                        "Сначала закрой существующее окно (кнопка 🚫 в редакторе дня), "
+                        "после этого добавь новое."
+                    ),
+                )
+                return
+            if closed_overlaps:
+                ids = [slot[0] for slot in closed_overlaps]
+                old_descr = ", ".join(describe_slot(s[1], s[2], s[3], s[4]) for s in closed_overlaps)
+                new_descr = f"{'служебное окно' if kind == 'break' else 'окно'} {start_time}–{end_time}"
+                state["pending_replace"] = {
+                    "kind": kind,
+                    "date": date_value,
+                    "start": start_time,
+                    "end": end_time,
+                    "ids": ids,
+                }
+                state["flow"] = "edit_day_input"
+                markup = types.InlineKeyboardMarkup()
+                markup.row(
+                    types.InlineKeyboardButton("Подтвердить", callback_data="replace_confirm"),
+                    types.InlineKeyboardButton("Отмена", callback_data="replace_cancel"),
+                )
+                bot.send_message(
+                    message.chat.id,
+                    f"Заменить {old_descr} на {new_descr}?",
+                    reply_markup=markup,
+                )
+                return
 
+            insert_slot(date_value, start_time, end_time, kind)
             state["flow"] = "edit_day_input"
             _render_day_view(message.chat.id, user_id, date_value, message)
             return
@@ -2526,15 +2593,6 @@ def text_router(message):
             return
         contact = get_contact_value(message)
         slot_id = user_data[user_id]["slot_id"]
-        _, is_blocked = get_client_note(user_id)
-        if is_blocked:
-            bot.send_message(
-                message.chat.id,
-                "Запись недоступна. Свяжитесь с мастером напрямую.",
-                reply_markup=get_main_menu(user_id),
-            )
-            user_data.pop(user_id, None)
-            return
         with db_lock:
             cursor.execute(
                 """
@@ -3471,24 +3529,11 @@ def callback_router(call):
             "target_user_id": target_user_id,
             "client_name": row[0] if row else "Клиент",
         }
-        note, is_blocked = get_client_note(target_user_id)
+        note, _ = get_client_note(target_user_id)
         bot.send_message(
             call.message.chat.id,
-            f"Текущая заметка: {note or 'нет'}\nСтатус ограничения: {'да' if is_blocked else 'нет'}\n\nВведите новую заметку:",
+            f"Текущая заметка: {note or 'нет'}\n\nВведите новую заметку:",
         )
-        return
-
-    if data.startswith("client_block_"):
-        target_user_id = int(data.split("_")[2])
-        with db_lock:
-            cursor.execute(
-                "SELECT client_name FROM bookings WHERE user_id=? ORDER BY id DESC LIMIT 1",
-                (target_user_id,),
-            )
-            row = cursor.fetchone()
-        blocked = toggle_client_block(target_user_id, row[0] if row else "Клиент")
-        text = "Клиент ограничен" if blocked else "Ограничение снято"
-        bot.send_message(call.message.chat.id, text, reply_markup=get_admin_menu(user_id))
         return
 
     if data.startswith("master_reschedule_start_"):
@@ -3892,6 +3937,32 @@ def callback_router(call):
         _delete_msg_safe(call.message.chat.id, state.pop("day_prompt_msg_id", None))
         sent = bot.send_message(call.message.chat.id, "Введи новое окно как HH:MM-HH:MM")
         state["day_prompt_msg_id"] = sent.message_id
+        return
+
+    if data == "replace_confirm":
+        state = admin_states.get(user_id, {})
+        pending = state.pop("pending_replace", None)
+        try:
+            bot.delete_message(call.message.chat.id, call.message.message_id)
+        except Exception:
+            pass
+        if not pending:
+            bot.answer_callback_query(call.id, "Нет ожидающей замены")
+            return
+        delete_slots_by_ids(pending["ids"])
+        insert_slot(pending["date"], pending["start"], pending["end"], pending["kind"])
+        _render_day_view(call.message.chat.id, user_id, pending["date"])
+        return
+
+    if data == "replace_cancel":
+        state = admin_states.get(user_id, {})
+        pending = state.pop("pending_replace", None)
+        try:
+            bot.delete_message(call.message.chat.id, call.message.message_id)
+        except Exception:
+            pass
+        if pending:
+            _render_day_view(call.message.chat.id, user_id, pending["date"])
         return
 
     if data == "edit_add_break":
