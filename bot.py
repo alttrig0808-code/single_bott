@@ -831,14 +831,14 @@ def next_days_markup(prefix, days=90, include_back=False, back_cb="admin_menu",
 
 def get_main_menu(user_id):
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    markup.row("👤 Клиент", "🛠 Админ")
+    markup.row("Клиент 👤", "Админ 🛠")
     return markup
 
 
 def get_client_menu():
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    markup.row("💅 Выбрать услугу", "📅 Мои записи")
-    markup.row("🧹 Очистить чат", "⬅️ Назад")
+    markup.row("Выбрать услугу 💅", "Мои записи 📅")
+    markup.row("Очистить чат 🧹", "Назад ⬅️")
     return markup
 
 
@@ -866,20 +866,20 @@ def format_client_booking_line(row):
 def get_admin_menu(user_id=None):
     markup = types.InlineKeyboardMarkup(row_width=2)
     markup.row(
-        types.InlineKeyboardButton("📅 График", callback_data="admin_schedule"),
-        types.InlineKeyboardButton("📒 Календарь", callback_data="admin_bookings_calendar"),
+        types.InlineKeyboardButton("График 📅", callback_data="admin_schedule"),
+        types.InlineKeyboardButton("Календарь 📒", callback_data="admin_bookings_calendar"),
     )
     markup.row(
-        types.InlineKeyboardButton("👥 Клиенты", callback_data="admin_clients"),
-        types.InlineKeyboardButton("📊 Статистика", callback_data="admin_stats"),
+        types.InlineKeyboardButton("Клиенты 👥", callback_data="admin_clients"),
+        types.InlineKeyboardButton("Статистика 📊", callback_data="admin_stats"),
     )
     markup.row(
-        types.InlineKeyboardButton("⚙️ Настройки", callback_data="admin_settings"),
-        types.InlineKeyboardButton("🚫 Закрыть дату", callback_data="admin_close_date"),
+        types.InlineKeyboardButton("Настройки ⚙️", callback_data="admin_settings"),
+        types.InlineKeyboardButton("Закрыть дату 🚫", callback_data="admin_close_date"),
     )
-    markup.add(types.InlineKeyboardButton("🧹 Очистить чат", callback_data="admin_clear_chat"))
+    markup.add(types.InlineKeyboardButton("Очистить чат 🧹", callback_data="admin_clear_chat"))
     if user_id is None or is_owner(user_id):
-        markup.add(types.InlineKeyboardButton("🛡 Админы", callback_data="admin_admins"))
+        markup.add(types.InlineKeyboardButton("Админы 🛡", callback_data="admin_admins"))
     return markup
 
 
@@ -937,10 +937,11 @@ def get_clients_list_markup(query=None):
 def get_client_card_markup(target_user_id):
     markup = types.InlineKeyboardMarkup()
     markup.row(
-        types.InlineKeyboardButton("Заметка", callback_data=f"client_note_{target_user_id}"),
-        types.InlineKeyboardButton("Все записи", callback_data=f"client_history_{target_user_id}"),
+        types.InlineKeyboardButton("Заметка 📝", callback_data=f"client_note_{target_user_id}"),
+        types.InlineKeyboardButton("Все записи 📜", callback_data=f"client_history_{target_user_id}"),
     )
-    markup.add(types.InlineKeyboardButton("Назад к списку", callback_data="admin_clients"))
+    markup.add(types.InlineKeyboardButton("Удалить клиента 🗑", callback_data=f"client_delete_{target_user_id}"))
+    markup.add(types.InlineKeyboardButton("Назад к списку ⬅️", callback_data="admin_clients"))
     return markup
 
 
@@ -1026,14 +1027,14 @@ def get_admin_settings_markup():
 def get_schedule_menu():
     markup = types.InlineKeyboardMarkup(row_width=2)
     markup.row(
-        types.InlineKeyboardButton("🧩 Настроить шаблон", callback_data="schedule_template"),
-        types.InlineKeyboardButton("👁 Показать шаблон", callback_data="schedule_show_template"),
+        types.InlineKeyboardButton("Настроить шаблон 🧩", callback_data="schedule_template"),
+        types.InlineKeyboardButton("Показать шаблон 👁", callback_data="schedule_show_template"),
     )
     markup.row(
-        types.InlineKeyboardButton("➕ Создать день", callback_data="schedule_create_day"),
-        types.InlineKeyboardButton("✏️ Редактировать", callback_data="schedule_edit_day"),
+        types.InlineKeyboardButton("Создать день ➕", callback_data="schedule_create_day"),
+        types.InlineKeyboardButton("Редактировать ✏️", callback_data="schedule_edit_day"),
     )
-    markup.add(types.InlineKeyboardButton("⬅️ Назад", callback_data="admin_menu"))
+    markup.add(types.InlineKeyboardButton("Назад ⬅️", callback_data="admin_menu"))
     return markup
 
 
@@ -1708,9 +1709,8 @@ def get_admin_booking_actions_markup(booking_id, user_id):
             "Предложить перенос", callback_data=f"master_reschedule_start_{booking_id}"
         )
     )
-    markup.row(
-        types.InlineKeyboardButton("Заметка", callback_data=f"client_note_{user_id}"),
-        types.InlineKeyboardButton("Ограничить", callback_data=f"client_block_{user_id}"),
+    markup.add(
+        types.InlineKeyboardButton("Заметка 📝", callback_data=f"client_note_{user_id}"),
     )
     return markup
 
@@ -3534,6 +3534,76 @@ def callback_router(call):
             call.message.chat.id,
             f"Текущая заметка: {note or 'нет'}\n\nВведите новую заметку:",
         )
+        return
+
+    if data.startswith("client_delete_"):
+        target_user_id = int(data.rsplit("_", 1)[1])
+        with db_lock:
+            cursor.execute(
+                "SELECT COUNT(*) FROM bookings WHERE user_id=?",
+                (target_user_id,),
+            )
+            total_b = cursor.fetchone()[0] or 0
+        if total_b > 0:
+            bot.answer_callback_query(
+                call.id,
+                "Удалить нельзя: у клиента есть записи (включая историю).",
+                show_alert=True,
+            )
+            return
+        markup = types.InlineKeyboardMarkup()
+        markup.row(
+            types.InlineKeyboardButton("Подтвердить", callback_data=f"client_del_yes_{target_user_id}"),
+            types.InlineKeyboardButton("Отмена", callback_data=f"client_del_no_{target_user_id}"),
+        )
+        bot.send_message(
+            call.message.chat.id,
+            "Удалить клиента и всю информацию о нём (заметку, анкету)?",
+            reply_markup=markup,
+        )
+        return
+
+    if data.startswith("client_del_yes_"):
+        target_user_id = int(data.rsplit("_", 1)[1])
+        with db_lock:
+            cursor.execute(
+                "SELECT COUNT(*) FROM bookings WHERE user_id=?",
+                (target_user_id,),
+            )
+            total_b = cursor.fetchone()[0] or 0
+        if total_b > 0:
+            try:
+                bot.delete_message(call.message.chat.id, call.message.message_id)
+            except Exception:
+                pass
+            bot.answer_callback_query(
+                call.id,
+                "Удалить нельзя: у клиента есть записи.",
+                show_alert=True,
+            )
+            return
+        with db_lock:
+            cursor.execute("DELETE FROM client_notes WHERE user_id=?", (target_user_id,))
+            cursor.execute("DELETE FROM client_profiles WHERE user_id=?", (target_user_id,))
+            conn.commit()
+        try:
+            bot.delete_message(call.message.chat.id, call.message.message_id)
+        except Exception:
+            pass
+        bot.send_message(
+            call.message.chat.id,
+            "Клиент удалён.",
+            reply_markup=get_clients_list_markup(),
+        )
+        return
+
+    if data.startswith("client_del_no_"):
+        target_user_id = int(data.rsplit("_", 1)[1])
+        try:
+            bot.delete_message(call.message.chat.id, call.message.message_id)
+        except Exception:
+            pass
+        render_client_card(call.message.chat.id, target_user_id)
         return
 
     if data.startswith("master_reschedule_start_"):
